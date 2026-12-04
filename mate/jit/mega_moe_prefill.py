@@ -219,7 +219,7 @@ def _stage1_kernel_name(
     use_situ_linear: bool,
 ) -> str:
     return _kernel_name(
-        f"mp{config.cc}_stage1_act{activation}_lin{int(use_situ_linear)}_{profile_mode}_v30_"
+        f"mp{config.cc}_stage1_act{activation}_lin{int(use_situ_linear)}_{profile_mode}_v31_"
         f"dual_sync_barrier_c{_num_owner_ctas(config)}w3",
         config,
     )
