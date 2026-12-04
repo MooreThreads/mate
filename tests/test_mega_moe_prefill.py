@@ -741,22 +741,22 @@ def test_mega_moe_prefill_matches_torch_reference(tokens, activation, l1_ring) -
 
 
 @supported_musa_compute_capability([31])
-@pytest.mark.parametrize("experts_per_rank", [1, 3, 31, 32, 33])
+@pytest.mark.parametrize("experts_per_rank", [1, 3, 31, 32, 33, 112])
 def test_prefill_local_expert_scan_matches_reference(experts_per_rank: int) -> None:
-    """Cover sub-warp, full-warp and multi-warp local expert prefix tables."""
+    """Cover local expert prefix tables at the configured expert-parallel size."""
     pytest.importorskip("torch_musa")
     requested = int(os.getenv("MATE_MEGA_MOE_PREFILL_TEST_PROCESSES", "8"))
-    if requested != 8:
-        pytest.skip("local expert scan regression requires 8 ranks")
+    if not 1 <= requested <= 8:
+        raise ValueError("local expert scan regression requires between 1 and 8 ranks")
     if requested > int(torch.musa.device_count()):
-        pytest.skip("local expert scan regression requires 8 MUSA devices")
+        pytest.skip(f"local expert scan regression requires {requested} MUSA devices")
 
     port = free_port()
     args = SimpleNamespace(
         # The public API uses the prefill path only above 128 tokens.
         tokens=129,
         experts=experts_per_rank * requested,
-        topk=4,
+        topk=min(4, experts_per_rank * requested),
         hidden=256,
         intermediate=256,
         activation="swiglu",
