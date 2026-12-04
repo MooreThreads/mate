@@ -67,7 +67,28 @@ def _profiler_event_time_range_us(event) -> tuple[float, float] | None:
     return None
 
 
-def _extract_profiler_kernel_events(prof, kernel_name: str) -> list[dict[str, float]]:
+def _extract_profiler_kernel_events(
+    prof, kernel_name: str, end_kernel_name: str | None = None
+) -> list[dict[str, float]]:
+    if end_kernel_name is not None:
+        starts = _extract_profiler_kernel_events(prof, kernel_name)
+        ends = _extract_profiler_kernel_events(prof, end_kernel_name)
+        if not starts or len(starts) != len(ends):
+            raise RuntimeError(
+                "Profiler found unmatched Stage 2 compute/finish kernels"
+            )
+        spans = []
+        for start, end in zip(starts, ends):
+            if end["start_us"] < start["end_us"]:
+                raise RuntimeError("Stage 2 finish kernel precedes compute completion")
+            spans.append(
+                {
+                    "start_us": start["start_us"],
+                    "duration_us": end["end_us"] - start["start_us"],
+                    "end_us": end["end_us"],
+                }
+            )
+        return spans
     kernel_events = []
     for event in prof.events():
         if kernel_name not in getattr(event, "name", ""):
@@ -111,6 +132,7 @@ def _bench_kineto(
     suppress_kineto_output: bool,
     group: dist.ProcessGroup,
     flush_l2_bytes: int,
+    end_kernel_name: str | None = None,
 ) -> float:
     class empty_suppress:
         def __enter__(self):
@@ -154,7 +176,7 @@ def _bench_kineto(
                     fn()
                 prof.step()
 
-    kernel_events = _extract_profiler_kernel_events(prof, kernel_name)
+    kernel_events = _extract_profiler_kernel_events(prof, kernel_name, end_kernel_name)
     if not kernel_events:
         event_names = sorted(
             {
@@ -265,7 +287,10 @@ def _run(
             run_prefill, "mp31_prefill_stage1_impl", **kineto_args
         )
         stage2_seconds = _bench_kineto(
-            run_prefill, "mp31_prefill_stage2_impl", **kineto_args
+            run_prefill,
+            "mp31_prefill_stage2_impl",
+            end_kernel_name="mp31_prefill_stage2_finish",
+            **kineto_args,
         )
         stage3_seconds = _bench_kineto(
             run_prefill, "mp31_prefill_stage3_impl", **kineto_args

@@ -281,7 +281,7 @@ def gen_prefill_stage2_spec(
 ) -> JitSpec:
     kernel_config = _normalize_config(config)
     kernel_name = _kernel_name(
-        f"mp{kernel_config.cc}_stage2_remote_store_v3_dual_sync_barrier",
+        f"mp{kernel_config.cc}_stage2_remote_store_v4_cta_finish",
         kernel_config,
     )
     pool_tokens = _num_max_pool_tokens(kernel_config)
@@ -383,7 +383,7 @@ def get_prefill_stage2_module(
     kernel_config = _normalize_config(config)
     return (
         _kernel_name(
-            f"mp{kernel_config.cc}_stage2_remote_store_v3_dual_sync_barrier",
+            f"mp{kernel_config.cc}_stage2_remote_store_v4_cta_finish",
             kernel_config,
         ),
         _load_prefill_stage2_module(kernel_config),

@@ -76,4 +76,11 @@ void {{ func_name }}(
       tensor_map_l2_acts,
       tensor_map_l2_weights);
   MATE_CHECK_MUSA_KERNEL_LAUNCH();
+
+  auto finish = ::mega_moe::prefill::mp31_prefill_stage2_finish<
+      {{ num_max_tokens_per_rank }}, {{ hidden }}, {{ intermediate_hidden }},
+      {{ num_experts }}, {{ num_topk }}, {{ num_max_pool_tokens }},
+      {{ num_l1_ring_tokens }}, {{ num_ranks }}>;
+  finish<<<1, 256, 0, stream>>>(sym_buffer);
+  MATE_CHECK_MUSA_KERNEL_LAUNCH();
 }
