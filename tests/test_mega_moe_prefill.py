@@ -366,23 +366,28 @@ def prefill_reference_worker(
         torch.rand((tokens, num_experts), device="musa").topk(args.topk, dim=1).indices
     )
     weights = torch.rand((tokens, args.topk), device="musa")
-    sym.topk_weights[:tokens].copy_(weights / weights.sum(dim=1, keepdim=True))
+    weights = weights / weights.sum(dim=1, keepdim=True)
 
     logical_weights = local_logical_weights(
         local_rank, experts_per_rank, args.hidden, args.intermediate
     )
     l1_weights, l2_weights = transform_weights_for_mega_moe(*logical_weights)
 
-    y = torch.empty((tokens, args.hidden), dtype=torch.bfloat16, device="musa")
-    fp8_fp8_mega_moe(
-        y,
-        l1_weights,
-        l2_weights,
-        sym,
-        activation=args.activation,
-        activation_beta=args.activation_beta,
-        activation_linear_beta=args.activation_linear_beta,
-    )
+    outputs = []
+    for replay_idx in range(getattr(args, "replay_count", 1)):
+        weight_scale = 1.0 + replay_idx * 0.25
+        sym.topk_weights[:tokens].copy_(weights * weight_scale)
+        y = torch.empty((tokens, args.hidden), dtype=torch.bfloat16, device="musa")
+        fp8_fp8_mega_moe(
+            y,
+            l1_weights,
+            l2_weights,
+            sym,
+            activation=args.activation,
+            activation_beta=args.activation_beta,
+            activation_linear_beta=args.activation_linear_beta,
+        )
+        outputs.append((y, weight_scale))
     torch.musa.synchronize()
     dist.barrier(group=group)
 
@@ -392,43 +397,46 @@ def prefill_reference_worker(
         global_x = all_gather(sym.x[:tokens].float(), group)
         global_sf = all_gather(sym.x_sf[:tokens], group)
         global_idx = all_gather(sym.topk_idx[:tokens], group)
-        global_weights = all_gather(sym.topk_weights[:tokens], group)
-        reference = torch_reference(
-            global_x[local_rank],
-            global_sf[local_rank],
-            global_idx[local_rank],
-            global_weights[local_rank],
-            args.hidden,
-            args.intermediate,
-            args.activation,
-            args.activation_beta,
-            args.activation_linear_beta,
-        )
-        diff = (y.float() - reference.float()).abs()
-        reference_f = reference.float()
-        allowed = args.atol + args.rtol * reference_f.abs()
-        max_abs = float(diff.max())
-        max_rel = float((diff / reference_f.abs().clamp_min(1.0)).max())
-        violation = float((diff - allowed).clamp_min(0.0).max())
-        bad = int((diff > allowed).sum().item())
-        stats = torch.tensor(
-            [max_abs, max_rel, violation, float(bad)],
-            dtype=torch.float32,
-            device="musa",
-        )
-        dist.all_reduce(stats, op=dist.ReduceOp.MAX, group=group)
-        passed = float(stats[2]) == 0.0
-        if local_rank == 0:
-            print(
-                f"reference vs kernel: max_abs={float(stats[0]):.4f} "
-                f"max_rel={float(stats[1]):.4e} "
-                f"violation={float(stats[2]):.4f} bad={int(stats[3])} "
-                f"(atol={args.atol} rtol={args.rtol}) -> "
-                f"{'PASS' if passed else 'FAIL'}",
-                flush=True,
+        global_weights = all_gather(weights, group)
+        for y, weight_scale in outputs:
+            reference = torch_reference(
+                global_x[local_rank],
+                global_sf[local_rank],
+                global_idx[local_rank],
+                global_weights[local_rank] * weight_scale,
+                args.hidden,
+                args.intermediate,
+                args.activation,
+                args.activation_beta,
+                args.activation_linear_beta,
             )
-        if not passed:
-            raise AssertionError("MegaMoE output does not match the torch reference")
+            diff = (y.float() - reference.float()).abs()
+            reference_f = reference.float()
+            allowed = args.atol + args.rtol * reference_f.abs()
+            max_abs = float(diff.max())
+            max_rel = float((diff / reference_f.abs().clamp_min(1.0)).max())
+            violation = float((diff - allowed).clamp_min(0.0).max())
+            bad = int((diff > allowed).sum().item())
+            stats = torch.tensor(
+                [max_abs, max_rel, violation, float(bad)],
+                dtype=torch.float32,
+                device="musa",
+            )
+            dist.all_reduce(stats, op=dist.ReduceOp.MAX, group=group)
+            passed = float(stats[2]) == 0.0
+            if local_rank == 0:
+                print(
+                    f"reference vs kernel: max_abs={float(stats[0]):.4f} "
+                    f"max_rel={float(stats[1]):.4e} "
+                    f"violation={float(stats[2]):.4f} bad={int(stats[3])} "
+                    f"(atol={args.atol} rtol={args.rtol}) -> "
+                    f"{'PASS' if passed else 'FAIL'}",
+                    flush=True,
+                )
+            if not passed:
+                raise AssertionError(
+                    "MegaMoE output does not match the torch reference"
+                )
 
     if local_rank == 0:
         print(
@@ -701,6 +709,41 @@ def test_public_replay_shared_buffer_decode_prefill(activation: str) -> None:
 
 
 @supported_musa_compute_capability([31])
+@pytest.mark.parametrize("tokens", [129, 257])
+@pytest.mark.parametrize("activation", ["swiglu", "situ"])
+def test_prefill_finish_reuses_workspace(tokens: int, activation: str) -> None:
+    """Queue repeated prefill calls without a host barrier between invocations."""
+    pytest.importorskip("torch_musa")
+    requested = int(os.getenv("MATE_MEGA_MOE_PREFILL_TEST_PROCESSES", "8"))
+    if requested != 8 or requested > int(torch.musa.device_count()):
+        pytest.skip("prefill finish replay requires 8 MUSA devices")
+    port = free_port()
+    args = SimpleNamespace(
+        tokens=tokens,
+        experts=256,
+        topk=4,
+        hidden=256,
+        intermediate=256,
+        activation=activation,
+        activation_beta=4.0 if activation == "situ" else None,
+        activation_linear_beta=25.0 if activation == "situ" else None,
+        l1_ring=False,
+        # Four calls exercise both phase/sign states of the peer counters.
+        # Vary combine weights so stale output cannot satisfy the reference.
+        replay_count=4,
+        no_check=False,
+        atol=0.5,
+        rtol=1e-2,
+        master_addr=f"tcp://127.0.0.1:{port}",
+    )
+    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+    os.environ.setdefault("MASTER_PORT", str(port))
+    torch.multiprocessing.spawn(
+        prefill_reference_worker, args=(requested, args), nprocs=requested
+    )
+
+
+@supported_musa_compute_capability([31])
 @pytest.mark.parametrize("tokens", [4096, 8192], ids=["4k", "8k"])
 @pytest.mark.parametrize(
     "activation,l1_ring",
@@ -735,6 +778,39 @@ def test_mega_moe_prefill_matches_torch_reference(tokens, activation, l1_ring) -
     os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
     os.environ.setdefault("MASTER_PORT", str(port))
 
+    torch.multiprocessing.spawn(
+        prefill_reference_worker, args=(requested, args), nprocs=requested
+    )
+
+
+@supported_musa_compute_capability([31])
+@pytest.mark.parametrize("experts_per_rank", [1, 3, 31, 32, 33])
+def test_prefill_local_expert_scan_matches_reference(experts_per_rank: int) -> None:
+    """Cover sub-warp, full-warp and multi-warp local expert prefix tables."""
+    pytest.importorskip("torch_musa")
+    requested = int(os.getenv("MATE_MEGA_MOE_PREFILL_TEST_PROCESSES", "8"))
+    if requested != 8:
+        pytest.skip("local expert scan regression requires 8 ranks")
+    if requested > int(torch.musa.device_count()):
+        pytest.skip("local expert scan regression requires 8 MUSA devices")
+
+    port = free_port()
+    args = SimpleNamespace(
+        # The public API uses the prefill path only above 128 tokens.
+        tokens=129,
+        experts=experts_per_rank * requested,
+        topk=4,
+        hidden=256,
+        intermediate=256,
+        activation="swiglu",
+        activation_beta=None,
+        activation_linear_beta=None,
+        l1_ring=False,
+        no_check=False,
+        atol=0.5,
+        rtol=1e-2,
+        master_addr=f"tcp://127.0.0.1:{port}",
+    )
     torch.multiprocessing.spawn(
         prefill_reference_worker, args=(requested, args), nprocs=requested
     )

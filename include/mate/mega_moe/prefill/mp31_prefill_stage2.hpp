@@ -357,12 +357,41 @@ __global__ __launch_bounds__(kNumThreads,
   }
 
   __threadfence_system_noflush();
-  mtlink_barrier<kNumRanks, kNumMPs, kNumThreads, 0, 1, true>(
-      workspace, sym_buffer, blockIdx.x, threadIdx.x, [&]() { __syncthreads_lm(); }, true, true);
-  clear_prefill_split_workspace<kNumExperts, kNumRanks, kNumMPs, kNumThreads>(workspace);
+}
+
+// Launch on the Stage 2 stream after every compute CTA has exited and fenced its remote stores.
+template <uint32_t kNumMaxTokensPerRank,
+          uint32_t kHidden,
+          uint32_t kIntermediateHidden,
+          uint32_t kNumExperts,
+          uint32_t kNumTopk,
+          uint32_t kNumMaxPoolTokens,
+          uint32_t kNumL1RingTokens,
+          uint32_t kNumRanks>
+__global__ __launch_bounds__(256) void mp31_prefill_stage2_finish(layout::SymBuffer<kNumRanks> sym_buffer) {
+  constexpr uint32_t kNumThreads = 256;
+  const auto         layout      = unified::BufferLayout(sym_buffer.get_base_ptr(),
+                                            kNumRanks,
+                                            kNumExperts,
+                                            kNumMaxTokensPerRank,
+                                            kNumTopk,
+                                            kHidden,
+                                            kIntermediateHidden,
+                                            kNumMaxPoolTokens,
+                                            kNumL1RingTokens);
+  const auto         workspace   = layout.get_prefill_workspace();
+  auto               block_sync  = [&]() { __syncthreads_lm(); };
+
+  // Keep both peer-barrier phases. A single CTA needs no grid rendezvous.
+  mtlink_barrier<kNumRanks, 1, kNumThreads, 0, 1, true>(
+      workspace, sym_buffer, 0, threadIdx.x, block_sync, false, false);
+  block_sync();
+  clear_prefill_split_workspace<kNumExperts, kNumRanks, 1, kNumThreads>(workspace);
   __threadfence_system_noflush();
-  mtlink_barrier<kNumRanks, kNumMPs, kNumThreads, 1, 2, true>(
-      workspace, sym_buffer, blockIdx.x, threadIdx.x, [&]() { __syncthreads_lm(); }, true, true);
+  block_sync();
+  mtlink_barrier<kNumRanks, 1, kNumThreads, 1, 2, true>(
+      workspace, sym_buffer, 0, threadIdx.x, block_sync, false, false);
+  block_sync();
 }
 
 }  // namespace mega_moe::prefill
