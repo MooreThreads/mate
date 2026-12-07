@@ -52,7 +52,8 @@ template <uint32_t kNumMaxTokensPerRank,
           uint32_t kNumTokensPerWarp  = mutlass::NumThreadsPerWarp / kNumTopk,
           uint32_t kNumExpertsPerRank = kNumExperts / kNumRanks,
           bool     kUseSitu           = false,
-          bool     kUseSituLinear     = false>
+          bool     kUseSituLinear     = false,
+          bool     kUseSwigluScale    = false>
 __global__ __launch_bounds__(kNumThreads,
                              1) void mp31_fp8_fp8_mega_moe_stage1_impl(const uint32_t                     num_tokens,
                                                                        const layout::SymBuffer<kNumRanks> sym_buffer,
@@ -69,6 +70,7 @@ __global__ __launch_bounds__(kNumThreads,
                                                                        const uint64_t l2_acts_sf_k_stride,
                                                                        const MUtensorDescriptor tensor_map_l1_acts,
                                                                        const MUtensorDescriptor tensor_map_l1_weights,
+                                                                       const float              activation_clamp,
                                                                        const float              activation_beta,
                                                                        const float activation_linear_beta) {
   const uint32_t mp_idx     = blockIdx.x;
@@ -765,8 +767,19 @@ __global__ __launch_bounds__(kNumThreads,
               float     up_values[4];
               MUTE_UNROLL
               for (int i = 0; i < 4; ++i) {
-                gate_values[i] = static_cast<float>(ElementD(rAcc(gate_i + i)));
-                up_values[i]   = static_cast<float>(ElementD(rAcc(gate_i + kPairOffset + i)));
+                ElementD gate_bf16 = ElementD(rAcc(gate_i + i));
+                float    up_val    = static_cast<float>(ElementD(rAcc(gate_i + kPairOffset + i)));
+                if constexpr (!kUseSitu) {
+                  if (activation_clamp >= 0.0f) {
+                    gate_bf16 = ElementD(fminf(static_cast<float>(gate_bf16), activation_clamp));
+                    up_val    = fminf(fmaxf(up_val, -activation_clamp), activation_clamp);
+                  }
+                  if constexpr (kUseSwigluScale) {
+                    up_val += activation_linear_beta;
+                  }
+                }
+                gate_values[i] = static_cast<float>(gate_bf16);
+                up_values[i]   = up_val;
               }
               float4 gate = make_float4(gate_values[0], gate_values[1], gate_values[2], gate_values[3]);
               float4 up   = make_float4(up_values[0], up_values[1], up_values[2], up_values[3]);
@@ -781,18 +794,19 @@ __global__ __launch_bounds__(kNumThreads,
                            mp31::activation_tanh_bst4(mul(__frcp_rn(activation_linear_beta), up)));
                 }
               } else {
-                gate   = mul(gate, mp31::activation_sigmoid_bst4(gate));
-                gate.x = static_cast<float>(ElementD(gate.x));
-                gate.y = static_cast<float>(ElementD(gate.y));
-                gate.z = static_cast<float>(ElementD(gate.z));
-                gate.w = static_cast<float>(ElementD(gate.w));
+                const float4 sig_in = kUseSwigluScale ? mul(activation_beta, gate) : gate;
+                gate                = mul(gate, mp31::activation_sigmoid_bst4(sig_in));
+                gate.x              = static_cast<float>(ElementD(gate.x));
+                gate.y              = static_cast<float>(ElementD(gate.y));
+                gate.z              = static_cast<float>(ElementD(gate.z));
+                gate.w              = static_cast<float>(ElementD(gate.w));
               }
               const float4 output     = mul(up, gate);
               const float  outputs[4] = {
-                  static_cast<float>(ElementD(output.x)),
-                  static_cast<float>(ElementD(output.y)),
-                  static_cast<float>(ElementD(output.z)),
-                  static_cast<float>(ElementD(output.w)),
+                   static_cast<float>(ElementD(output.x)),
+                   static_cast<float>(ElementD(output.y)),
+                   static_cast<float>(ElementD(output.z)),
+                   static_cast<float>(ElementD(output.w)),
               };
               MUTE_UNROLL
               for (int i = 0; i < 4; ++i) {
