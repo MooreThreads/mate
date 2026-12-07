@@ -142,7 +142,22 @@
           "kind": "module_import_from",
           "path": "mate/deep_gemm.py",
           "import_module": "mate.mega_moe",
-          "exclude_names": ["SymmBuffer"]
+          "exclude_names": [
+            "SymmBuffer",
+            "MegaMoESymmBuffer",
+            "MegaMoEPrefillSymmBuffer",
+            "PrefillSymmBuffer"
+          ]
+        },
+        {
+          "kind": "module_import_from",
+          "path": "mate/deep_gemm.py",
+          "import_module": "mate.mega_gate"
+        },
+        {
+          "kind": "module_import_from",
+          "path": "mate/deep_gemm.py",
+          "import_module": "mate.mega_mhc"
         }
       ],
       "detail_pages": [
@@ -153,7 +168,22 @@
               "kind": "module_import_from",
               "path": "mate/deep_gemm.py",
               "import_module": "mate.mega_moe",
-              "exclude_names": ["SymmBuffer"]
+              "exclude_names": [
+                "SymmBuffer",
+                "MegaMoESymmBuffer",
+                "MegaMoEPrefillSymmBuffer",
+                "PrefillSymmBuffer"
+              ]
+            },
+            {
+              "kind": "module_import_from",
+              "path": "mate/deep_gemm.py",
+              "import_module": "mate.mega_gate"
+            },
+            {
+              "kind": "module_import_from",
+              "path": "mate/deep_gemm.py",
+              "import_module": "mate.mega_mhc"
             }
           ]
         }

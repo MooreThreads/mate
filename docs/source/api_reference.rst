@@ -100,16 +100,30 @@ Mega MoE
 --------
 
 Distributed :doc:`Mega MoE <api/mega_moe>` entrypoints for DeepGEMM-style
-expert execution across a process group. Use this path when you need the
-split-prefill distributed FP8 expert runtime rather than a single MoE GEMM
-operator.
-The same APIs are available through ``mate.deep_gemm`` and ``mate.mega_moe``;
-the ``mate.deep_gemm`` aliases are the usual integration surface.
+expert execution, fused ``bf16_mega_gate`` routing, and fused ``mega_mhc``
+HyperConnection seams. The same APIs are available through ``mate.deep_gemm``,
+the ``deep_gemm`` wrapper, and ``mate.mega_moe`` / ``mate.mega_gate`` /
+``mate.mega_mhc``.
 
 - ``mate.deep_gemm.get_symm_buffer_for_mega_moe``
 - ``mate.deep_gemm.get_token_alignment_for_mega_moe``
+- ``mate.deep_gemm.get_block_m_for_mega_moe``
 - ``mate.deep_gemm.transform_weights_for_mega_moe``
 - ``mate.deep_gemm.fp8_fp8_mega_moe``
+- ``mate.deep_gemm.fp8_fp4_mega_moe``
+- ``mate.deep_gemm.get_mega_moe_capabilities``
+- ``mate.deep_gemm.is_mega_moe_available``
+- ``mate.deep_gemm.check_mega_moe_support``
+- ``mate.deep_gemm.bf16_mega_gate``
+- ``mate.deep_gemm.get_bf16_mega_gate_config``
+- ``mate.deep_gemm.get_mega_gate_capabilities``
+- ``mate.deep_gemm.is_mega_gate_available``
+- ``mate.deep_gemm.check_mega_gate_support``
+- ``mate.deep_gemm.mega_mhc``
+- ``mate.deep_gemm.mhc_fused_post_pre``
+- ``mate.deep_gemm.get_mega_mhc_capabilities``
+- ``mate.deep_gemm.is_mega_mhc_available``
+- ``mate.deep_gemm.check_mega_mhc_support``
 
 Hyperconnection
 ---------------
