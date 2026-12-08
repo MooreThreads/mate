@@ -81,6 +81,7 @@ mixed-dtype MoE GEMM, batched GEMM, and DeepGEMM-specific metadata / logits
 helpers.
 
 - ``mate.gemm.ragged_m_moe_gemm_8bit``
+- ``mate.gemm.ragged_m_moe_gemm_swiglu_8bit``
 - ``mate.gemm.ragged_m_moe_gemm_16bit``
 - ``mate.gemm.ragged_k_moe_gemm_8bit``
 - ``mate.gemm.ragged_k_moe_gemm_16bit``

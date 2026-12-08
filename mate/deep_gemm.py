@@ -12,6 +12,7 @@ from mate.gemm import (
     masked_moe_gemm_16bit,
     ragged_k_moe_gemm_16bit,
     ragged_m_moe_gemm_8bit,
+    ragged_m_moe_gemm_swiglu_8bit,
     masked_moe_gemm_8bit,
     ragged_k_moe_gemm_8bit,
 )
@@ -123,6 +124,38 @@ def m_grouped_fp8_gemm_nt_contiguous(
         scale_granularity_mnk=recipe,
         alignment_m=alignment_m,
         backend=backend,
+    )
+
+
+def m_grouped_fp8_gemm_nt_contiguous_swiglu(
+    a: Tuple[torch.Tensor, torch.Tensor],
+    b: Tuple[torch.Tensor, torch.Tensor],
+    d: Tuple[torch.Tensor, torch.Tensor],
+    expert_counts: torch.Tensor,
+    recipe: Optional[Tuple[int, int, int]] = None,
+    compiled_dims: str = "nk",
+    disable_ue8m0_cast: bool = True,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
+    swiglu_limit: Optional[float] = None,
+    num_mp: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    _ = compiled_dims
+    if not disable_ue8m0_cast:
+        raise ValueError(
+            "m_grouped_fp8_gemm_nt_contiguous_swiglu does not support UE8M0 casting"
+        )
+    return ragged_m_moe_gemm_swiglu_8bit(
+        a,
+        b,
+        expert_counts,
+        d,
+        gemm_mode="per_expert",
+        scale_granularity_mnk=recipe,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_beta=swiglu_beta,
+        swiglu_limit=swiglu_limit,
+        num_mp=num_mp,
     )
 
 
