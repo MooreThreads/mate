@@ -12,6 +12,7 @@ from mate.gemm import (
     masked_moe_gemm_16bit,
     ragged_k_moe_gemm_16bit,
     ragged_m_moe_gemm_8bit,
+    ragged_m_moe_gemm_swiglu_8bit,
     masked_moe_gemm_8bit,
     ragged_k_moe_gemm_8bit,
 )
@@ -27,11 +28,33 @@ from mate.jit.gemm.deep_gemm.paged_mqa_logits import (
     get_paged_mqa_logits_module,
 )
 from mate.jit.runtime import ffi_to_torch
+from mate.mega_gate import (
+    bf16_mega_gate as bf16_mega_gate,
+    check_mega_gate_support as check_mega_gate_support,
+    get_bf16_mega_gate_config as get_bf16_mega_gate_config,
+    get_mega_gate_capabilities as get_mega_gate_capabilities,
+    is_mega_gate_available as is_mega_gate_available,
+)
+from mate.mega_mhc import (
+    check_mega_mhc_support as check_mega_mhc_support,
+    get_mega_mhc_capabilities as get_mega_mhc_capabilities,
+    is_mega_mhc_available as is_mega_mhc_available,
+    mega_mhc as mega_mhc,
+    mhc_fused_post_pre as mhc_fused_post_pre,
+)
 from mate.mega_moe import (
+    MegaMoEPrefillSymmBuffer as MegaMoEPrefillSymmBuffer,
+    MegaMoESymmBuffer as MegaMoESymmBuffer,
+    PrefillSymmBuffer as PrefillSymmBuffer,
     SymmBuffer as SymmBuffer,
+    check_mega_moe_support as check_mega_moe_support,
+    fp8_fp4_mega_moe as fp8_fp4_mega_moe,
     fp8_fp8_mega_moe as fp8_fp8_mega_moe,
+    get_block_m_for_mega_moe as get_block_m_for_mega_moe,
+    get_mega_moe_capabilities as get_mega_moe_capabilities,
     get_symm_buffer_for_mega_moe as get_symm_buffer_for_mega_moe,
     get_token_alignment_for_mega_moe as get_token_alignment_for_mega_moe,
+    is_mega_moe_available as is_mega_moe_available,
     transform_weights_for_mega_moe as transform_weights_for_mega_moe,
 )
 
@@ -101,6 +124,38 @@ def m_grouped_fp8_gemm_nt_contiguous(
         scale_granularity_mnk=recipe,
         alignment_m=alignment_m,
         backend=backend,
+    )
+
+
+def m_grouped_fp8_gemm_nt_contiguous_swiglu(
+    a: Tuple[torch.Tensor, torch.Tensor],
+    b: Tuple[torch.Tensor, torch.Tensor],
+    d: Tuple[torch.Tensor, torch.Tensor],
+    expert_counts: torch.Tensor,
+    recipe: Optional[Tuple[int, int, int]] = None,
+    compiled_dims: str = "nk",
+    disable_ue8m0_cast: bool = True,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
+    swiglu_limit: Optional[float] = None,
+    num_mp: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    _ = compiled_dims
+    if not disable_ue8m0_cast:
+        raise ValueError(
+            "m_grouped_fp8_gemm_nt_contiguous_swiglu does not support UE8M0 casting"
+        )
+    return ragged_m_moe_gemm_swiglu_8bit(
+        a,
+        b,
+        expert_counts,
+        d,
+        gemm_mode="per_expert",
+        scale_granularity_mnk=recipe,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_beta=swiglu_beta,
+        swiglu_limit=swiglu_limit,
+        num_mp=num_mp,
     )
 
 

@@ -53,6 +53,11 @@ from .gemm.deep_gemm.paged_mqa_logits import (
 from .gemm.deep_gemm.paged_mqa_logits import (
     get_paged_mqa_logits_module as get_paged_mqa_logits_module,
 )
+from .gemm.deep_gemm.ragged_moe_w13_swiglu import (
+    RaggedMoeW13SwigluJitConfig as RaggedMoeW13SwigluJitConfig,
+    gen_ragged_moe_w13_swiglu_spec as gen_ragged_moe_w13_swiglu_spec,
+    get_ragged_moe_w13_swiglu_module as get_ragged_moe_w13_swiglu_module,
+)
 from .gemm.masked_moe_gemm_mixed_dtype import (
     gen_masked_moe_gemm_mixed_dtype_aot as gen_masked_moe_gemm_mixed_dtype_aot,
 )
@@ -132,6 +137,9 @@ __all__ = [
     "gen_paged_mqa_logits_aot",
     "gen_paged_mqa_logits_spec",
     "get_paged_mqa_logits_module",
+    "RaggedMoeW13SwigluJitConfig",
+    "gen_ragged_moe_w13_swiglu_spec",
+    "get_ragged_moe_w13_swiglu_module",
     "gen_mla_ops_aot",
     "gen_mla_ops_spec",
     "get_mla_ops_module",

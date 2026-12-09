@@ -1,4 +1,5 @@
 import functools
+import math
 from enum import Enum
 from typing import Literal, Optional, Tuple, Union, cast
 
@@ -11,6 +12,11 @@ from mate.jit.gemm.deep_gemm.gemm import (
     GEMM_TYPE_M_GROUPED_MASKED,
     GEMM_TYPE_NORMAL,
     get_deep_gemm_gemm_module,
+)
+from mate.jit.gemm.deep_gemm.ragged_moe_w13_swiglu import (
+    RAGGED_MOE_W13_SWIGLU_FUNC_NAME,
+    RAGGED_MOE_W13_SWIGLU_MAX_EXPERTS_BUCKETS,
+    get_ragged_moe_w13_swiglu_module,
 )
 from mate.jit.gemm.masked_moe_gemm_mixed_dtype import (
     masked_moe_gemm_mixed_dtype_mutlass,
@@ -498,6 +504,247 @@ def ragged_m_moe_gemm_8bit(
         assert False, "Not supported gemm mode"
 
     return out
+
+
+def _validate_fp8_scale_pair(
+    name: str,
+    pair: object,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if not isinstance(pair, tuple) or len(pair) != 2:
+        raise TypeError(f"{name} must be a 2-tuple of (fp8_tensor, scale_tensor)")
+    fp8_tensor, scale_tensor = pair
+    if not isinstance(fp8_tensor, torch.Tensor) or not isinstance(
+        scale_tensor, torch.Tensor
+    ):
+        raise TypeError(f"{name} elements must be torch.Tensor instances")
+    if fp8_tensor.dtype != torch.float8_e4m3fn:
+        raise ValueError(
+            f"{name}[0] must have dtype torch.float8_e4m3fn, got {fp8_tensor.dtype}"
+        )
+    if scale_tensor.dtype != torch.float32:
+        raise ValueError(
+            f"{name}[1] must have dtype torch.float32, got {scale_tensor.dtype}"
+        )
+    if fp8_tensor.device.type != "musa":
+        raise ValueError(
+            f"{name}[0] must be a MUSA tensor, got device {fp8_tensor.device}"
+        )
+    if scale_tensor.device != fp8_tensor.device:
+        raise ValueError(f"{name}[0] and {name}[1] must be on the same device")
+    if not fp8_tensor.is_contiguous():
+        raise ValueError(f"{name}[0] must be contiguous")
+    if not scale_tensor.is_contiguous():
+        raise ValueError(f"{name}[1] must be contiguous")
+    return fp8_tensor, scale_tensor
+
+
+@mate_api
+def ragged_m_moe_gemm_swiglu_8bit(
+    input_a: Tuple[torch.Tensor, torch.Tensor],
+    input_b: Tuple[torch.Tensor, torch.Tensor],
+    ragged_tokens_info: torch.Tensor,
+    out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    *,
+    gemm_mode: Literal["per_expert"] = "per_expert",
+    scale_granularity_mnk: Optional[Tuple[int, int, int]] = None,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
+    swiglu_limit: Optional[float] = None,
+    num_mp: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Perform fused W8A8 block-128 MoE Stage-1 GEMM, generalized SwiGLU, and FP8 quantization.
+
+    Computes per-expert grouped ``W13`` matrix multiplication on contiguous
+    expert-sorted ``float8_e4m3fn`` activations and ``[num_experts, 2 * I, K]``
+    gate/up weights, applies ``(min(gate, limit) * sigmoid(alpha * min(gate, limit)))
+    * (clamp(up, -limit, limit) + beta)`` in FP32, and directly quantizes each
+    128-element output group to ``float8_e4m3fn`` with ``float32`` per-group scales.
+
+    Parameters
+    ----------
+    input_a : Tuple[Tensor, Tensor]
+        Tuple ``(a_fp8, scale_a)`` of contiguous MUSA tensors:
+        ``a_fp8`` has shape ``(total_tokens, hidden_size)`` with dtype ``torch.float8_e4m3fn``;
+        ``scale_a`` has shape ``(total_tokens, hidden_size // 128)`` with dtype ``torch.float32``.
+    input_b : Tuple[Tensor, Tensor]
+        Tuple ``(w13_fp8, scale_w13)`` of contiguous MUSA tensors where the first
+        ``intermediate_size`` rows per expert hold gate weights and the second
+        ``intermediate_size`` rows hold up weights:
+        ``w13_fp8`` has shape ``(num_experts, 2 * intermediate_size, hidden_size)``
+        with dtype ``torch.float8_e4m3fn``; ``scale_w13`` has shape
+        ``(num_experts, (2 * intermediate_size) // 128, hidden_size // 128)``
+        with dtype ``torch.float32``.
+    ragged_tokens_info : Tensor
+        Contiguous ``torch.int32`` tensor of shape ``(num_experts,)`` containing
+        the token count routed to each expert.
+    out : Optional[Tuple[Tensor, Tensor]]
+        Optional pre-allocated output tuple ``(out_fp8, out_scale)`` with shapes
+        ``(total_tokens, intermediate_size)`` (``torch.float8_e4m3fn``) and
+        ``(total_tokens, intermediate_size // 128)`` (``torch.float32``).
+        Allocated automatically when ``None``.
+    gemm_mode : Literal["per_expert"]
+        Metadata layout selector. Currently only ``"per_expert"`` is supported.
+    scale_granularity_mnk : Optional[Tuple[int, int, int]]
+        Quantization block granularity ``(m, n, k)``. Default and only supported
+        value is ``(1, 128, 128)``.
+    swiglu_alpha : float
+        Sigmoid slope multiplier ``alpha`` in ``gate * sigmoid(alpha * gate)``.
+        Default is ``1.0`` (standard SiLU).
+    swiglu_beta : float
+        Additive offset ``beta`` on the up projection ``(up + beta)``.
+        Default is ``0.0`` (use ``1.0`` for ``SwiGLU7`` / GPT-OSS style).
+    swiglu_limit : Optional[float]
+        Optional positive clamp ``L`` enforcing ``gate <= L`` and
+        ``-L <= up <= L`` prior to the gated product. Default is ``None``.
+    num_mp : Optional[int]
+        Number of MPs for the persistent launch grid. Defaults to all MPs on the
+        target device.
+
+    Returns
+    -------
+    Tuple[Tensor, Tensor]
+        ``(out_fp8, out_scale)`` ready for downstream W8A8 block-128 MoE ``W2``.
+    """
+    if gemm_mode != "per_expert":
+        raise ValueError(
+            f"ragged_m_moe_gemm_swiglu_8bit only supports gemm_mode='per_expert', got {gemm_mode!r}"
+        )
+    if scale_granularity_mnk is None:
+        scale_granularity_mnk = (1, 128, 128)
+    if tuple(scale_granularity_mnk) != (1, 128, 128):
+        raise ValueError(
+            "ragged_m_moe_gemm_swiglu_8bit requires scale_granularity_mnk=(1, 128, 128), "
+            f"got {scale_granularity_mnk!r}"
+        )
+
+    a_fp8, scale_a = _validate_fp8_scale_pair("input_a", input_a)
+    b_fp8, scale_b = _validate_fp8_scale_pair("input_b", input_b)
+    if b_fp8.device != a_fp8.device:
+        raise ValueError("input_a and input_b must be on the same device")
+
+    if not isinstance(ragged_tokens_info, torch.Tensor):
+        raise TypeError("ragged_tokens_info must be a torch.Tensor")
+    if ragged_tokens_info.device != a_fp8.device:
+        raise ValueError("ragged_tokens_info must be on the same device as input_a")
+    if ragged_tokens_info.dtype != torch.int32 or ragged_tokens_info.ndim != 1:
+        raise ValueError("ragged_tokens_info must be a 1D torch.int32 tensor")
+    if not ragged_tokens_info.is_contiguous():
+        raise ValueError("ragged_tokens_info must be contiguous")
+
+    if a_fp8.ndim != 2 or scale_a.ndim != 2:
+        raise ValueError("input_a tensors must be 2D")
+    if b_fp8.ndim != 3 or scale_b.ndim != 3:
+        raise ValueError("input_b tensors must be 3D")
+
+    total_tokens, hidden_size = a_fp8.shape
+    num_experts, full_n, b_hidden = b_fp8.shape
+    max_supported_experts = RAGGED_MOE_W13_SWIGLU_MAX_EXPERTS_BUCKETS[-1]
+    if num_experts <= 0 or num_experts > max_supported_experts:
+        raise ValueError(
+            f"num_experts must be in [1, {max_supported_experts}], got {num_experts}"
+        )
+    if ragged_tokens_info.shape != (num_experts,):
+        raise ValueError(
+            f"ragged_tokens_info shape must be ({num_experts},), got {tuple(ragged_tokens_info.shape)}"
+        )
+    if hidden_size < 128 or hidden_size % 128 != 0:
+        raise ValueError(
+            f"hidden_size must be a positive multiple of 128, got {hidden_size}"
+        )
+    if b_hidden != hidden_size:
+        raise ValueError(
+            f"input_b hidden_size ({b_hidden}) must match input_a hidden_size ({hidden_size})"
+        )
+    if full_n < 256 or full_n % 256 != 0:
+        raise ValueError(
+            "input_b out_hidden_size (2 * intermediate_size) must be a positive multiple of 256, "
+            f"got {full_n}"
+        )
+    intermediate_size = full_n // 2
+    if scale_a.shape != (total_tokens, hidden_size // 128):
+        raise ValueError(
+            f"input_a[1] shape must be ({total_tokens}, {hidden_size // 128}), "
+            f"got {tuple(scale_a.shape)}"
+        )
+    if scale_b.shape != (num_experts, full_n // 128, hidden_size // 128):
+        raise ValueError(
+            f"input_b[1] shape must be ({num_experts}, {full_n // 128}, {hidden_size // 128}), "
+            f"got {tuple(scale_b.shape)}"
+        )
+
+    alpha = float(swiglu_alpha)
+    beta = float(swiglu_beta)
+    if not (math.isfinite(alpha) and math.isfinite(beta)):
+        raise ValueError("swiglu_alpha and swiglu_beta must be finite")
+    has_clamp = swiglu_limit is not None
+    limit_val = 0.0
+    if has_clamp:
+        limit_val = float(swiglu_limit)
+        if not math.isfinite(limit_val) or limit_val <= 0.0:
+            raise ValueError(
+                f"swiglu_limit must be finite and positive when specified, got {swiglu_limit!r}"
+            )
+
+    musa = getattr(torch, "musa", None)
+    if musa is None or not musa.is_available():
+        raise RuntimeError("MUSA runtime is not available")
+    major, minor = musa.get_device_capability(a_fp8.device)
+    if major * 10 + minor < 31:
+        raise ValueError(
+            f"ragged_m_moe_gemm_swiglu_8bit requires MP31 or newer, got MP{major}{minor}"
+        )
+
+    if out is None:
+        out_fp8 = torch.empty(
+            (total_tokens, intermediate_size),
+            device=a_fp8.device,
+            dtype=torch.float8_e4m3fn,
+        )
+        out_scale = torch.empty(
+            (total_tokens, intermediate_size // 128),
+            device=a_fp8.device,
+            dtype=torch.float32,
+        )
+    else:
+        out_fp8, out_scale = _validate_fp8_scale_pair("out", out)
+        if out_fp8.device != a_fp8.device:
+            raise ValueError("out must be on the same device as input_a")
+        if out_fp8.shape != (total_tokens, intermediate_size):
+            raise ValueError(
+                f"out[0] shape must be ({total_tokens}, {intermediate_size}), "
+                f"got {tuple(out_fp8.shape)}"
+            )
+        if out_scale.shape != (total_tokens, intermediate_size // 128):
+            raise ValueError(
+                f"out[1] shape must be ({total_tokens}, {intermediate_size // 128}), "
+                f"got {tuple(out_scale.shape)}"
+            )
+
+    if total_tokens == 0:
+        return out_fp8, out_scale
+
+    resolved_mps = resolve_num_mps(a_fp8.device, num_mp)
+    mod = get_ragged_moe_w13_swiglu_module(
+        hidden=hidden_size,
+        intermediate_hidden=intermediate_size,
+        has_clamp=has_clamp,
+        num_experts=num_experts,
+    )
+    mod.get_function(RAGGED_MOE_W13_SWIGLU_FUNC_NAME)(
+        a_fp8,
+        scale_a,
+        b_fp8,
+        scale_b,
+        ragged_tokens_info,
+        out_fp8,
+        out_scale,
+        alpha,
+        beta,
+        limit_val,
+        int(resolved_mps),
+    )
+    return out_fp8, out_scale
 
 
 @mate_api

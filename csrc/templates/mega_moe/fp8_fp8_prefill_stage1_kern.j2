@@ -95,7 +95,7 @@ void {{ func_name }}(
       {{ num_mps }}, {{ num_ranks }}, {{ "true" if use_situ else "false" }},
       {{ "true" if use_situ_linear else "false" }},
       {{ "true" if dispatch_only else "false" }}, {{ "true" if compute_only else "false" }},
-      {{ num_owner_ctas }}>;
+      {{ num_owner_ctas }}, {{ "true" if use_swiglu_scale else "false" }}>;
   MATE_MUSA_RUNTIME_CHECK(musaFuncSetAttribute(
       kernel, musaFuncAttributeMaxDynamicSharedMemorySize, {{ smem_size }}));
   musaStream_t stream = get_stream(l1_acts.device());

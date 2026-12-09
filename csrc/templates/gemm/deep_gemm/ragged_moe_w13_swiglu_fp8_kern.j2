@@ -1,0 +1,141 @@
+#include <cstdint>
+
+#include <musa_runtime.h>
+#include <mutlass/mutlass.h>
+#include <tvm/ffi/extra/musa/device_guard.h>
+
+#include "mate/gemm/deep_gemm/mp31_ragged_moe_w13_swiglu_fp8.hpp"
+#include "op_utils.hpp"
+
+using namespace tvm;
+
+void {{ func_name }}(
+  ffi::TensorView a,
+  ffi::TensorView sfa,
+  ffi::TensorView b,
+  ffi::TensorView sfb,
+  ffi::TensorView counts,
+  ffi::TensorView out_fp8,
+  ffi::TensorView out_scale,
+  double swiglu_alpha,
+  double swiglu_beta,
+  double swiglu_limit,
+  int64_t num_mps
+) {
+  CHECK_INPUT_AND_TYPE(a, dl_float8_e4m3fn);
+  CHECK_INPUT_AND_TYPE(sfa, dl_float32);
+  CHECK_INPUT_AND_TYPE(b, dl_float8_e4m3fn);
+  CHECK_INPUT_AND_TYPE(sfb, dl_float32);
+  CHECK_INPUT_AND_TYPE(counts, dl_int32);
+  CHECK_INPUT_AND_TYPE(out_fp8, dl_float8_e4m3fn);
+  CHECK_INPUT_AND_TYPE(out_scale, dl_float32);
+
+  CHECK_DEVICE(sfa, a);
+  CHECK_DEVICE(b, a);
+  CHECK_DEVICE(sfb, a);
+  CHECK_DEVICE(counts, a);
+  CHECK_DEVICE(out_fp8, a);
+  CHECK_DEVICE(out_scale, a);
+
+  CHECK_DIM(2, a);
+  CHECK_DIM(2, sfa);
+  CHECK_DIM(3, b);
+  CHECK_DIM(3, sfb);
+  CHECK_DIM(1, counts);
+  CHECK_DIM(2, out_fp8);
+  CHECK_DIM(2, out_scale);
+
+  constexpr int64_t kHidden = {{ hidden }};
+  constexpr int64_t kIntermediateHidden = {{ intermediate_hidden }};
+  constexpr int64_t kMaxExperts = {{ max_experts }};
+
+  const int64_t total_m = a.size(0);
+  const int64_t num_experts = b.size(0);
+
+  TVM_FFI_ICHECK_GE(total_m, 0);
+  TVM_FFI_ICHECK_EQ(a.size(1), kHidden);
+  TVM_FFI_ICHECK_EQ(sfa.size(0), total_m);
+  TVM_FFI_ICHECK_EQ(sfa.size(1), kHidden / 128);
+  TVM_FFI_ICHECK_GT(num_experts, 0);
+  TVM_FFI_ICHECK_LE(num_experts, kMaxExperts);
+  TVM_FFI_ICHECK_EQ(b.size(1), 2 * kIntermediateHidden);
+  TVM_FFI_ICHECK_EQ(b.size(2), kHidden);
+  TVM_FFI_ICHECK_EQ(sfb.size(0), num_experts);
+  TVM_FFI_ICHECK_EQ(sfb.size(1), (2 * kIntermediateHidden) / 128);
+  TVM_FFI_ICHECK_EQ(sfb.size(2), kHidden / 128);
+  TVM_FFI_ICHECK_EQ(counts.size(0), num_experts);
+  TVM_FFI_ICHECK_EQ(out_fp8.size(0), total_m);
+  TVM_FFI_ICHECK_EQ(out_fp8.size(1), kIntermediateHidden);
+  TVM_FFI_ICHECK_EQ(out_scale.size(0), total_m);
+  TVM_FFI_ICHECK_EQ(out_scale.size(1), kIntermediateHidden / 128);
+  TVM_FFI_ICHECK_GT(num_mps, 0);
+
+  if (total_m == 0) {
+    return;
+  }
+
+  ffi::MUSADeviceGuard device_guard(a.device().device_id);
+
+  using Traits = mate::deep_gemm::Mp31RaggedMoeW13SwigluFp8Traits<
+      {{ hidden }},
+      {{ intermediate_hidden }},
+      {{ "true" if has_clamp else "false" }},
+      {{ max_experts }},
+      {{ stages }},
+      {{ group_m }}>;
+  auto kernel = mate::deep_gemm::mp31_ragged_moe_w13_swiglu_fp8_kernel<Traits>;
+
+  static uint64_t configured_dev_mask = 0;
+  const int dev_id = a.device().device_id;
+  if (dev_id >= 0 && dev_id < 64) {
+    const uint64_t bit = 1ull << dev_id;
+    if ((__atomic_load_n(&configured_dev_mask, __ATOMIC_ACQUIRE) & bit) == 0) {
+      check_mp31(a.device(), "{{ func_name }}");
+      MATE_MUSA_RUNTIME_CHECK(musaFuncSetAttribute(
+          kernel, musaFuncAttributeMaxDynamicSharedMemorySize, Traits::kSharedStorageBytes));
+      __atomic_fetch_or(&configured_dev_mask, bit, __ATOMIC_RELEASE);
+    }
+  } else {
+    check_mp31(a.device(), "{{ func_name }}");
+    MATE_MUSA_RUNTIME_CHECK(musaFuncSetAttribute(
+        kernel, musaFuncAttributeMaxDynamicSharedMemorySize, Traits::kSharedStorageBytes));
+  }
+
+  constexpr auto kFp8DescType = MU_TENSOR_DESCRIPTOR_DATA_TYPE_UINT8;
+  const auto desc_a = TmeDesc(
+      mute::make_tuple(
+          static_cast<muuint64_t>(kHidden),
+          static_cast<muuint64_t>(total_m),
+          1ull),
+      mute::make_tuple(
+          static_cast<muuint64_t>(a.stride(0)),
+          static_cast<muuint64_t>(total_m) * static_cast<muuint64_t>(a.stride(0))),
+      a.data_ptr(),
+      kFp8DescType).desc;
+  const auto desc_b = TmeDesc(
+      mute::make_tuple(
+          static_cast<muuint64_t>(kHidden),
+          static_cast<muuint64_t>(2 * kIntermediateHidden),
+          static_cast<muuint64_t>(num_experts)),
+      mute::make_tuple(
+          static_cast<muuint64_t>(b.stride(1)),
+          static_cast<muuint64_t>(b.stride(0))),
+      b.data_ptr(),
+      kFp8DescType).desc;
+
+  musaStream_t stream = get_stream(a.device());
+  kernel<<<static_cast<int>(num_mps), Traits::kNumThreads, Traits::kSharedStorageBytes, stream>>>(
+      desc_a,
+      desc_b,
+      static_cast<const float*>(sfa.data_ptr()),
+      static_cast<const float*>(sfb.data_ptr()),
+      static_cast<const int32_t*>(counts.data_ptr()),
+      static_cast<uint8_t*>(out_fp8.data_ptr()),
+      static_cast<float*>(out_scale.data_ptr()),
+      static_cast<uint32_t>(total_m),
+      static_cast<uint32_t>(num_experts),
+      static_cast<float>(swiglu_alpha),
+      static_cast<float>(swiglu_beta),
+      static_cast<float>(swiglu_limit));
+  MATE_CHECK_MUSA_KERNEL_LAUNCH();
+}
