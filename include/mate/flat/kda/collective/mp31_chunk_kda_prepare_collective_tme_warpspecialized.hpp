@@ -5,6 +5,7 @@
 #include <mutlass/numeric_conversion.h>
 
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <mute/arch/copy_mp31.hpp>
@@ -13,17 +14,17 @@
 #include <mute/atom/copy_traits_mp31.hpp>
 #include <mute/swizzle_layout.hpp>
 #include <mute/tensor.hpp>
-#include <mutlass/gemm/collective/collective_builder.hpp>
 #include <type_traits>
 
+#include "mate/attention/fmha/pipeline_ws.hpp"
 #include "mate/common/layout.hpp"
 #include "mate/common/mma_mp31_sqmma.hpp"
 #include "mate/flat/collective/flat_collective_inverse_nxn.hpp"
 #include "mate/flat/collective/flat_collective_mma_tme_sqmma.hpp"
 #include "mate/flat/kda/chunk_kda_components.hpp"
+#include "mate/flat/kda/collective/chunk_kda_mma_policy.hpp"
 #include "mate/flat/kda/kda_arch_traits.hpp"
 #include "mate/flat/kda/kda_permutes.hpp"
-#include "mate/flat/kda/named_barrier.hpp"
 #include "mate/flat/simd_helper.hpp"
 
 // The MP31 frontend exposes the correctly-rounded reciprocal-square-root
@@ -74,9 +75,21 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
   //   warp 0: load Q -> registers -> RMS norm -> smem_norm_q
   //   warp 1: load K -> registers -> RMS norm -> smem_norm_k
   //   warp 2: load G -> gate cumsum (fp32) + workspace.total
-  //   warp 3: the KKT inverse solve, and nothing else
-  //   warps 4-7: decayed = norm*q * gate, k_inverse = norm*k / gate, SQMMA
-  //              gemm, inverse + k_restored + P epilogue, and the TMA stores
+  //   warp 3: the 16x16 lower-triangular solve, the fold's A-operand staging,
+  //           the P-side epilogue (A_rec = P @ inv on ONE warp's wmma) and the
+  //           inverse publish, and nothing else
+  //   warps 4-7: the chunk pipeline -
+  //              [scale_normalized_qk] decayed = norm*q * gate, k_inverse =
+  //              norm*k / gate, k_restored staged in the fold's B layout;
+  //              [decayed @ k_inverse] the combined KKT + P SQMMA, scattered
+  //              into the KKT matrix and the staged P tile for warp 3;
+  //              [inv^T @ k_restored] the fold SQMMA, whose result T is written
+  //              directly to the slot-ordered workspace frame - plus the TME store.
+  //
+  // The inverse is consumed inside K1 (the squad's fold and warp 3's A_rec),
+  // so the solve sits on warp 3 between its two consumers; the recurrence
+  // additionally reads the published inverse field until its own IP GEMM is
+  // folded away (a separate step).
   static constexpr int NumProducerWarps   = 4;
   static constexpr int NumConsumerWarps   = 4;
   static constexpr int NumThreadsPerBlock = (NumProducerWarps + NumConsumerWarps) * mutlass::NumThreadsPerWarp;
@@ -96,9 +109,6 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
   static constexpr int SmemAlignmentBytes = 256;
   static constexpr int VecSize            = 4;
 
-  // Async barrier ids are hardware ids, not shared-memory byte offsets.
-  // Keep the named barrier range and the two pipeline ranges disjoint.
-
   // The MUTLASS builder requires at least two stages, but the producer
   // register path only needs the consumer's operand tiles.
   using BuilderStageCount = mutlass::gemm::collective::StageCount<2>;
@@ -106,32 +116,45 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
   // The SQMMA operand layouts follow ArchTag: MP32 needs its own SQMMA
   // encoding (the MP31 atom does not survive the backend on an mp_32 target),
   // while the workspace drain path is selected separately below.
-  using CollectiveMmaQK =
-      typename mutlass::gemm::collective::CollectiveBuilder<ArchTag,
-                                                            mutlass::arch::OpClassTensorOp,
-                                                            Element,
-                                                            StrideQ,
-                                                            2,
-                                                            Element,
-                                                            StrideK,
-                                                            2,
-                                                            float,
-                                                            TileShapeQK,
-                                                            Shape<_1, _1, _1>,
-                                                            BuilderStageCount,
-                                                            mutlass::gemm::KernelTmeWarpSpecialized>::CollectiveOp;
+  using MmaPolicy = ChunkKdaMmaPolicy<ArchTag, Element, 2, BuilderStageCount, mutlass::gemm::KernelTmeWarpSpecialized>;
+
+  using CollectiveMmaQK              = typename MmaPolicy::template Collective<TileShapeQK, StrideQ, StrideK>;
   static constexpr int BuilderStages = CollectiveMmaQK::DispatchPolicy::Stages;
   static_assert(BuilderStages == BuilderStageCount::value);
 
   using TiledMmaQK = typename CollectiveMmaQK::TiledMma;
   static_assert(decltype(size(TiledMmaQK{}))::value == NumConsumerWarps * mutlass::NumThreadsPerWarp);
 
+  // ---- the inverse fold: T = inverse_beta^T * k_restored -------------------
+  // The tile is M = 16 (chunk token) x N = 128 (head) x K = 16 (chunk).  MP31's
+  // bf16 SQMMA has no M=16/N=128 atom, so the atom is MP31_32x128x16: M is padded
+  // 16 -> 32 and the atom's extra rows are dropped, while N = 128 is covered by
+  // ONE atom in ONE warpsquad -- no head split, no second gemm.  A =
+  // inverse_beta^T declares K-major, which is the solve's own column layout; B =
+  // k_restored declares MN-major, i.e. the head axis is contiguous, exactly how the
+  // scale pass writes it: nothing is transposed or repacked.  The scale pass
+  // writes that head axis in NATURAL order (which vectorizes the staging
+  // store); the workspace's LogicalToSlot permutation is applied at the T
+  // writeback instead.
+  static constexpr int kNPadKRInv = 32;  // the atom's M; rows >= kChunk are dropped
+  using AtomKRInv                 = conditional_t<is_same_v<Element, mutlass::bfloat16_t>,
+                                                  mute::MP31_32x128x16_F32BF16BF16_SS<mute::TCE::Major::K, mute::TCE::Major::MN>,
+                                                  mute::MP31_32x128x16_F32F16F16_SS<mute::TCE::Major::K, mute::TCE::Major::MN>>;
+  using TiledMmaKRInv             = decltype(mute::make_tiled_mma(AtomKRInv{}));
+  static_assert(decltype(size(TiledMmaKRInv{}))::value == NumConsumerWarps * mutlass::NumThreadsPerWarp);
+  using SmemLayoutInverseBeta = decltype(mute::tile_to_shape(
+      mute::MP31::SQMMA::
+          make_canonical_gemm_smem_atom_layout<Element, mute::TCE::Major::K, Int<kNPadKRInv>, Int<kChunk>>(),
+      Shape<Int<kNPadKRInv>, Int<kChunk>>{}));
+  using SmemLayoutKRestore    = decltype(mute::tile_to_shape(
+      mute::MP31::SQMMA::
+          make_canonical_gemm_smem_atom_layout<Element, mute::TCE::Major::MN, Int<kHeadDim>, Int<kChunk>>(),
+      Shape<Int<kHeadDim>, Int<kChunk>>{}));
+  static_assert(cosize_v<SmemLayoutInverseBeta> == kNPadKRInv * kChunk);
+  static_assert(cosize_v<SmemLayoutKRestore> == kHeadDim * kChunk);
+
   static constexpr int PipelineStages = 1;
-  // Depth of the raw Q/K/G staging.  Two stages let a producer warp issue the
-  // next chunk's TMA before the consumers have finished reading the current
-  // one, which is the whole point of the TME load; one stage leaves a single
-  // 4 KiB request in flight per warp and exposes a full TMA round trip on the
-  // critical path.  Costs 3 * 4 KiB of shared memory.
+  // Raw tiles are normalized in place; the norm pipeline protects their reuse.
   static constexpr int RawStages = 1;
   using SmemLayoutDecayed =
       decltype(mate::unstage_smem_layout(typename CollectiveMmaQK::SmemLayoutA{}, Int<PipelineStages>{}));
@@ -192,19 +215,12 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
       make_tensor(make_gmem_ptr(static_cast<Element*>(nullptr)), typename Workspace::DecayedLayout{}),
       take<0, 2>(SmemLayoutDecayed{})));
 
-  // k_restored lives in the k_inverse pad half and uses the same canonical
-  // 16x128 tile layout for both the fused-pass stores and the TME store.
-  // The gmem side is viewed as (kChunk, kHeadDim, records) row-major, which
-  // addresses the same bytes as Workspace::KRestoredLayout's (kHeadDim,
-  // kChunk, records) view, so the TME store needs no transpose.  The record
-  // stride is the chunk-major Workspace::RecordStride, not the field size.
-  using SmemLayoutKRestoredTile = decltype(take<0, 2>(SmemLayoutKInverse{}));
-  using TMEWorkspaceKRestored   = decltype(make_tme_copy(
-      MP31_TME_STORE{},
-      make_tensor(make_gmem_ptr(static_cast<Element*>(nullptr)),
-                  make_layout(make_shape(Int<kChunk>{}, Int<kHeadDim>{}, int32_t{}),
-                              make_stride(Int<kHeadDim>{}, _1{}, Int<Workspace::RecordStrideInt>{}))),
-      SmemLayoutKRestoredTile{}));
+  // The direct T writeback uses the same row-major gmem view as the old TME
+  // store.  Its record stride is the chunk-major Workspace::RecordStride, not
+  // the field size.
+  using GmemLayoutKRestored =
+      decltype(make_layout(make_shape(Int<kChunk>{}, Int<kHeadDim>{}, int32_t{}),
+                           make_stride(Int<kHeadDim>{}, _1{}, Int<Workspace::RecordStrideInt>{})));
 
   template <class StorageElement, class SmemLayout>
   using SmemArray = array_aligned<StorageElement, cosize_v<SmemLayout>, SmemAlignmentBytes>;
@@ -234,13 +250,17 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
       };
     };
     typename CollectiveInverseNxN::SharedStorage smem_inverse_workspace;
-    // 16x16 bf16 P tile staged by consumer warps 2/3 before the coalesced write.
+    // 16x16 bf16 P tile staged by the four consumer warps; warp 3 reads it for
+    // the A_rec = P @ inv wmma, so the kkt pipeline protects its reuse.
     array_aligned<Element, kChunk * kChunk, 16> smem_p_stage;
+    // The fold's A operand: inverse_beta staged as bf16 in the atom's own
+    // layout (K = i contiguous).  +1 KiB.
+    SmemArray<Element, SmemLayoutInverseBeta> smem_inverse_beta;
   };
 
   static constexpr int SharedStorageSize = sizeof(SharedStorage);
-  // One raw stage keeps the struct at ~30.8 KiB, which lets five CTAs/MP fit
-  // the 192 KiB/MP budget.
+  // One raw stage keeps the struct at ~31.8 KiB (fold A operand included),
+  // which lets five CTAs/MP fit the 192 KiB/MP budget.
   static_assert(SharedStorageSize <= 40 * 1024, "shared memory must fit 5 CTAs per MP");
 
   struct Params;
@@ -274,166 +294,83 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
     float                               lower_bound;
     typename Workspace::MutablePointers workspace;
     TMEWorkspaceDecayed                 tme_workspace_decayed;
-    TMEWorkspaceKRestored               tme_workspace_k_restored;
     TMELoadRaw                          tme_q;
     TMELoadRaw                          tme_k;
     TMELoadRaw                          tme_g;
   };
 
-  // ---------------------------------------------------------------------
-  // Hand-off rings.
-  //
-  // This line's mutlass carries no MP31 warp-specialised pipeline, so the four
-  // hand-offs K1 needs are named-barrier rings, spelled the way the recurrence
-  // collective spells its input rings: a producer waits its ring's empty pair
-  // before it writes a stage and publishes the full pair after, and a consumer
-  // waits the full pair and releases the empty one after its last read.
-  //
-  // Warp-role synchronization: the norm producers are warps 0/1/2 and the
-  // consumers are warps 4-7; the decayed producers are warps 4-7 and the store
-  // consumer is the last of them.  Norm is released after the fused pass to
-  // overlap the next fill.
-  using PrepareBarrier = PrepareBarriers<PipelineStages, RawStages>;
-  using NormRing       = NamedBarrierRing<PipelineStages, PrepareBarrier::NormFull, PrepareBarrier::NormEmpty>;
-  // The decayed tile has a single stage: the four consumer warps publish its
-  // ready side and the TMA store waits it.  Reuse across chunks is ordered by
-  // KktReady's rendezvous, so there is no empty side -- this is not a ring.
-  struct DecayedReady {
-    static MUTLASS_DEVICE constexpr int full(int sequence) {
-      return PrepareBarrier::DecayedReady;
-    }
-    static MUTLASS_DEVICE constexpr uint32_t phase(int sequence) {
-      return uint32_t(sequence & 1);
-    }
-    static MUTLASS_DEVICE void publish(int sequence) {
-      arrive_warp(full(sequence));
-    }
-    static MUTLASS_DEVICE void wait(int sequence) {
-      wait_warp(full(sequence), int(phase(sequence)));
-    }
-  };
-  // A raw tile owns one transaction barrier: lane 0 arms it (the
-  // arrive_and_expect_tx) and issues the copy, and every lane of that warp waits
-  // the same barrier, so a warp normalizes as soon as *its own* tile has landed.
-  // The stage it lands in is the norm stage, so the free side is NormEmpty --
-  // the caller waits that before it issues (see the producers).
-  template <int FullBase>
-  struct RawTmeRing {
-    static MUTLASS_DEVICE constexpr int stage(int sequence) {
-      return sequence % RawStages;
-    }
-    static MUTLASS_DEVICE constexpr int full(int sequence) {
-      return FullBase + sequence % RawStages;
-    }
-    static MUTLASS_DEVICE constexpr uint32_t phase(int sequence) {
-      return uint32_t((sequence / RawStages) & 1);
-    }
-    static MUTLASS_DEVICE void arm(int sequence) {
-      named_barrier_arrive_and_expect_tx(full(sequence), kRawTileBytes);
-    }
-    static MUTLASS_DEVICE void wait(int sequence) {
-      wait_warp(full(sequence), int(phase(sequence)));
-    }
-  };
-  using RawQRing = RawTmeRing<PrepareBarrier::RawQFull>;
-  using RawKRing = RawTmeRing<PrepareBarrier::RawKFull>;
-  using RawGRing = RawTmeRing<PrepareBarrier::RawGFull>;
+  // Keep data single-buffered while rotating hardware barriers independently.
+  // Reusing one MP31 barrier every chunk can hang even with correct phase counts.
+  static constexpr int BarriersPerStage = 2;
+  using PipelineAsync                   = mutlass::Mp31PipelineAsyncWarpSpecialized<PipelineStages, BarriersPerStage>;
+  using PipelineLoad                    = mutlass::Mp31PipelineTmeAsyncWarpSpecialized<RawStages, BarriersPerStage>;
+  using PipelineState                   = typename PipelineAsync::PipelineState;
+  using LoadState                       = typename PipelineLoad::PipelineState;
 
-  struct BarrierStorage;
+  // One byte per hardware barrier, excluding MUTLASS's reserved barrier zero.
+  struct alignas(1) BarrierStorage {
+    uint8_t norm[PipelineAsync::NumBarriers];
+    uint8_t decayed[PipelineAsync::NumBarriers];
+    uint8_t kkt[PipelineAsync::NumBarriers];
+    uint8_t inverse[PipelineAsync::NumBarriers];
+    uint8_t load_q[PipelineLoad::NumBarriers];
+    uint8_t load_k[PipelineLoad::NumBarriers];
+    uint8_t load_g[PipelineLoad::NumBarriers];
+  };
+  static_assert(sizeof(BarrierStorage) + mutlass::arch::AsyncBarrier::ReservedAsyncBarrierCount <=
+                mutlass::arch::AsyncBarrier::HardwareMaxNumAsyncTransactionBarriers);
 
   struct Pipeline {
-    // Sequences stand in for the mutlass pipeline states: each role advances its
-    // own cursor once per chunk and the ring turns the cursor into a barrier
-    // pair, an id and a phase.
-    int norm_read;
-    int norm_write;
-    int decayed_read;
-    int decayed_write;
-    int load_q_read;
-    int load_q_write;
-    int load_k_read;
-    int load_k_write;
-    int load_g_read;
-    int load_g_write;
-    // Consumer-side release cursors for the raw stages, advanced once per chunk.
-    // Phase of the KktReady handshake, tracked by the inverse warp (the only
-    // consumer of that barrier): one completion per chunk.
-    uint32_t inverse_ready_phase;
-    // Phase of the KktFree handshake, tracked by the KKT warps (its only
-    // waiters).  Starts at 1: the barrier is initialised in phase 0, so the first
-    // wait (phase 1) passes immediately - chunk 0 has no solve to wait for.
-    // Starting at 0 deadlocks, because chunk 0's scatter would be waiting for a
-    // publish that depends on that very scatter.
-    uint32_t inverse_free_phase;
+    // Arrival counts are warps; only lane zero commits/releases a stage.
+    PipelineAsync norm;
+    PipelineAsync decayed;
+    PipelineAsync kkt;
+    PipelineAsync inverse;
+    PipelineLoad  load_q;
+    PipelineLoad  load_k;
+    PipelineLoad  load_g;
+    PipelineState norm_read, norm_write;
+    PipelineState decayed_read, decayed_write;
+    PipelineState kkt_read, kkt_write;
+    PipelineState inverse_read, inverse_write;
+    LoadState     load_q_read, load_q_write;
+    LoadState     load_k_read, load_k_write;
+    LoadState     load_g_read, load_g_write;
 
-    MUTLASS_DEVICE explicit Pipeline(BarrierStorage* storage)
-        : norm_read(0),
-          norm_write(0),
-          decayed_read(0),
-          decayed_write(0),
-          load_q_read(0),
-          load_q_write(0),
-          load_k_read(0),
-          load_k_write(0),
-          load_g_read(0),
-          load_g_write(0),
-          inverse_ready_phase(0),
-          inverse_free_phase(1) {
-      (void)storage;
+    MUTLASS_DEVICE explicit Pipeline(BarrierStorage*)
+        : norm({NumProducerWarps - 1, NumConsumerWarps}, offsetof(BarrierStorage, norm)),
+          decayed({NumConsumerWarps, 1}, offsetof(BarrierStorage, decayed)),
+          kkt({NumConsumerWarps, 1}, offsetof(BarrierStorage, kkt)),
+          inverse({1, NumConsumerWarps}, offsetof(BarrierStorage, inverse)),
+          load_q({kRawTileBytes, 1, 1}, offsetof(BarrierStorage, load_q)),
+          load_k({kRawTileBytes, 1, 1}, offsetof(BarrierStorage, load_k)),
+          load_g({kRawTileBytes, 1, 1}, offsetof(BarrierStorage, load_g)),
+          norm_write(mutlass::make_producer_start_state_warpspecialized<PipelineAsync>()),
+          decayed_write(mutlass::make_producer_start_state_warpspecialized<PipelineAsync>()),
+          kkt_write(mutlass::make_producer_start_state_warpspecialized<PipelineAsync>()),
+          inverse_write(mutlass::make_producer_start_state_warpspecialized<PipelineAsync>()),
+          load_q_write(mutlass::make_producer_start_state_warpspecialized<PipelineLoad>()),
+          load_k_write(mutlass::make_producer_start_state_warpspecialized<PipelineLoad>()),
+          load_g_write(mutlass::make_producer_start_state_warpspecialized<PipelineLoad>()) {
     }
   };
 
-  struct alignas(1) BarrierStorage {
-    // The four handshakes, then every ring pair; one byte per barrier id, so the
-    // ids in PrepareBarriers are offsets into this array.
-    uint8_t stage[PrepareBarrier::NumBarriers];
-  };
+  static MUTLASS_DEVICE void init_stage_barriers(BarrierStorage*, int) {
+    // Each MUTLASS pipeline initializes its disjoint barrier range in warp zero.
+  }
 
-  // All four consumer warps publish into the single-buffered matrix, so the
-  // solve warp's wait on KktReady is a phase-tracked wait on the arrivals
-  // of every writer.  Every lane waits (a phase test is non-destructive,
-  // exactly like the pipeline's full-barrier waits), so no extra __syncwarp is
-  // needed before the lanes that read the matrix.
-  struct KktReadyWait {
-    uint32_t phase;
-
-    MUTLASS_DEVICE void operator()() const {
-      named_barrier_wait(PrepareBarrier::KktReady, phase);
+  static MUTLASS_DEVICE void commit_warp(PipelineAsync& pipeline, PipelineState state) {
+    __syncwarp();
+    if (mutlass::canonical_lane_idx() == 0) {
+      pipeline.producer_commit(state);
     }
-  };
+  }
 
-  static MUTLASS_DEVICE void init_stage_barriers(BarrierStorage* barrier_storage, int tid) {
-    (void)barrier_storage;
-    if (tid == 0) {
-      // All four consumer warps rendezvous over the staged P tile; the same
-      // meeting orders reuse of that tile across chunks.
-      named_barrier_init(PrepareBarrier::KktReady, 4);
-      // All four writers arrive once each after their scatter; the inverse warp
-      // consumes that phase before it reads the matrix.  It arrives once after
-      // publishing the inverse and the writers wait for that before their next
-      // scatter (the decayed release no longer orders it - see consumer_loop).
-      named_barrier_init(PrepareBarrier::KktFree, 1);
-
-      // K1's hand-off rings.  The counts are the roles that arrive on them:
-      //   norm    - the three producer warps publish, the four consumer warps release;
-      //   decayed - the four consumer warps publish, the store warp releases;
-      //   raw     - lane 0 of the owning producer warp arms the tile (one arrival;
-      //             the TME engine owns the completion), the four consumer warps
-      //             release.
-      MUTLASS_PRAGMA_UNROLL
-      for (int j = 0; j < PipelineStages; ++j) {
-        named_barrier_init(PrepareBarrier::NormFull + j, uint32_t(NumProducerWarps - 1));
-        named_barrier_init(PrepareBarrier::NormEmpty + j, uint32_t(NumConsumerWarps));
-        named_barrier_init(PrepareBarrier::DecayedReady + j, uint32_t(NumConsumerWarps));
-      }
-      MUTLASS_PRAGMA_UNROLL
-      for (int j = 0; j < RawStages; ++j) {
-        // One arrival per raw tile: its producer warp's lane 0 arms it (the TME
-        // engine owns the completion).  The free side is NormEmpty.
-        named_barrier_init(PrepareBarrier::RawQFull + j, 1);
-        named_barrier_init(PrepareBarrier::RawKFull + j, 1);
-        named_barrier_init(PrepareBarrier::RawGFull + j, 1);
-      }
+  template <class Pipe>
+  static MUTLASS_DEVICE void release_warp(Pipe& pipeline, typename Pipe::PipelineState state) {
+    __syncwarp();
+    if (mutlass::canonical_lane_idx() == 0) {
+      pipeline.consumer_release(state);
     }
   }
 
@@ -463,10 +400,6 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
     // (kChunk, kHeadDim, outer) row-major view of k_restored: same flat
     // offsets as Workspace::KRestoredLayout's (kHeadDim, kChunk, outer), with
     // the chunk-major record stride (not the 2048-element field size).
-    auto workspace_k_restored =
-        make_tensor(make_gmem_ptr(args.workspace.k_restored),
-                    make_layout(make_shape(Int<kChunk>{}, Int<kHeadDim>{}, outer),
-                                make_stride(Int<kHeadDim>{}, _1{}, Int<Workspace::RecordStrideInt>{})));
     auto gmem_q = make_raw_gmem_tensor(problem_size, args.stride_q, args.ptr_q, problem_size.Hqk);
     auto gmem_k = make_raw_gmem_tensor(problem_size, args.stride_k, args.ptr_k, problem_size.Hqk);
     auto gmem_g = make_raw_gmem_tensor(problem_size, args.stride_g, args.ptr_g, problem_size.H);
@@ -484,7 +417,6 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
         args.lower_bound,
         args.workspace,
         make_tme_copy(MP31_TME_STORE{}, workspace_decayed, take<0, 2>(SmemLayoutDecayed{})),
-        make_tme_copy(MP31_TME_STORE{}, workspace_k_restored, SmemLayoutKRestoredTile{}),
         make_tme_copy(MP31_TME_LOAD{}, gmem_q, SmemLayoutRaw{}),
         make_tme_copy(MP31_TME_LOAD{}, gmem_k, SmemLayoutRaw{}),
         make_tme_copy(MP31_TME_LOAD{}, gmem_g, SmemLayoutRaw{}),
@@ -574,9 +506,15 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
   // the hardware, which is exactly what the partial-chunk path wants: the
   // normalize pass zeroes the invalid rows anyway, and the cumsum reads the
   // inactive-gate sentinel instead of the loaded byte.
-  template <class Ring, class TmeLoad>
-  MUTLASS_DEVICE static void tme_load_raw_issue(
-      TmeLoad const& tme_load, int tokens, int tokens_total, int head, int heads, Element* s_raw, int sequence) {
+  template <class TmeLoad>
+  MUTLASS_DEVICE static void tme_load_raw_issue(TmeLoad const& tme_load,
+                                                int            tokens,
+                                                int            tokens_total,
+                                                int            head,
+                                                int            heads,
+                                                Element*       s_raw,
+                                                PipelineLoad&  pipeline,
+                                                LoadState      state) {
     int lane = mutlass::canonical_lane_idx();
     // s_raw is already offset to this chunk's stage by the caller.
     // TME_LOAD_Unpack only ever reads the box origin out of the source
@@ -590,18 +528,11 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
     auto          box_start = m_all(make_coord(tokens, head, _));
     auto          src       = make_tensor(box_start.data(), make_layout(Int<kBoxElems>{}));
     auto          dst       = make_tensor(make_smem_ptr(s_raw), make_layout(Int<kBoxElems>{}));
-    // The caller has already waited the stage free (NormEmpty).
+    // The caller has already acquired the norm stage protecting this storage.
     if (lane == 0) {
-      Ring::arm(sequence);
-      copy(tme_load.with(named_barrier_id(Ring::full(sequence))), src, dst);
+      pipeline.producer_acquire(state);
+      copy(tme_load.with(pipeline.producer_get_barrier_id(state)), src, dst);
     }
-  }
-
-  // The owning warp waits its own tile; lanes that are not lane 0 wait through
-  // wait_warp's rendezvous.
-  template <class Ring>
-  MUTLASS_DEVICE static void tme_load_raw_wait(int sequence) {
-    Ring::wait(sequence);
   }
 
   // -------------------------------------------------------------------------
@@ -695,58 +626,62 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
     float  gate_scale = -a_log_exp * kLog2E;
     float  gate_coeff = params.lower_bound * kLog2E;
     float4 cumsum     = simd::splat4(0.0f);
-    for (int row = 0; row < kChunk; ++row) {
-      float4 raw_g = simd::splat4(static_cast<float>(inactive_gate_raw_element()));
-      if (row < actual_len) {
-        raw_g = load_qk_vec4(sGCumsum, row, col_base);
+    // The cumsum is updated in place, so the compiler keeps every row's load
+    // behind the previous row's store; load a group of rows up front instead.
+    constexpr int RowsPerGroup = 4;
+    static_assert(kChunk % RowsPerGroup == 0);
+    MUTE_UNROLL
+    for (int row0 = 0; row0 < kChunk; row0 += RowsPerGroup) {
+      float4 raw_g[RowsPerGroup];
+      MUTE_UNROLL
+      for (int i = 0; i < RowsPerGroup; ++i) {
+        raw_g[i] = simd::splat4(static_cast<float>(inactive_gate_raw_element()));
+        if (row0 + i < actual_len) {
+          raw_g[i] = load_qk_vec4(sGCumsum, row0 + i, col_base);
+        }
       }
-      float4 gate = raw_g;
-      if constexpr (HasGateParams) {
-        float4 exp_arg = simd::vmul(simd::vadd(raw_g, dt), gate_scale);
-        gate           = simd::vmul(rcp_native(simd::vadd(simd::fast_exp2(exp_arg), 1.0f)), gate_coeff);
+      MUTE_UNROLL
+      for (int i = 0; i < RowsPerGroup; ++i) {
+        float4 gate = raw_g[i];
+        if constexpr (HasGateParams) {
+          float4 exp_arg = simd::vmul(simd::vadd(raw_g[i], dt), gate_scale);
+          gate           = simd::vmul(rcp_native(simd::vadd(simd::fast_exp2(exp_arg), 1.0f)), gate_coeff);
+        }
+        cumsum = simd::vadd(cumsum, gate);
+        store_qk_vec4(sGCumsum, row0 + i, col_base, simd::fast_exp2(cumsum));
       }
-      cumsum = simd::vadd(cumsum, gate);
-      store_qk_vec4(sGCumsum, row, col_base, simd::fast_exp2(cumsum));
     }
     int    record = Workspace::record(problem_size, work_desc, chunk_idx);
-    float4 total  = simd::fast_exp2(cumsum);
-    // `total` is an Element row: one rounding to the workspace type here, so K2
-    // and the reference replay read back exactly the same decay product.
-    using TotalVec = mutlass::Array<float, 4>;
-    mutlass::NumericArrayConverter<Element, float, 4, mutlass::FloatRoundStyle::round_to_nearest> round_total;
-    *reinterpret_cast<mutlass::Array<Element, 4>*>(params.workspace.total + int64_t(record) * Workspace::RecordStride +
-                                                   col_base) = round_total(*reinterpret_cast<TotalVec const*>(&total));
+    float4 total  = make_float4(Components::encode_total(cumsum.x),
+                               Components::encode_total(cumsum.y),
+                               Components::encode_total(cumsum.z),
+                               Components::encode_total(cumsum.w));
+    // `total` stays FP32 in the workspace.  Rounding here would erase the
+    // per-chunk decay at long context lengths before K2 applies it.
+    *reinterpret_cast<float4*>(params.workspace.total + int64_t(record) * Workspace::RecordStrideFloat + col_base) =
+        total;
   }
 
-  // Producer-squad warp 3: TME store of the decayed tile and k_restored once consumers
-  // published them.
+  // Consumer-squad store warp: TME store of the decayed tile, issued as soon
+  // as all four consumer warps have published it - long before the fold, so
+  // the transfer overlaps the KKT+P gemm and the whole epilogue.
   template <class ProblemSize, class WorkDesc>
-  static MUTLASS_DEVICE void store_decayed(SharedStorage&     shared_storage,
-                                           Params const&      params,
-                                           ProblemSize const& problem_size,
-                                           WorkDesc const&    work_desc,
-                                           int                chunk_idx,
-                                           int                outer) {
+  static MUTLASS_DEVICE void store_decayed_tile(SharedStorage&     shared_storage,
+                                                Params const&      params,
+                                                ProblemSize const& problem_size,
+                                                WorkDesc const&    work_desc,
+                                                int                chunk_idx,
+                                                int                outer) {
     if (mutlass::canonical_lane_idx() != 0) {
       return;
     }
     int  record    = Workspace::record(problem_size, work_desc, chunk_idx);
     auto g_decayed = params.tme_workspace_decayed.get_tme_tensor(make_shape(Int<2 * kChunk>{}, Int<kHeadDim>{}, outer));
     auto s_decayed = make_tensor(make_smem_ptr(shared_storage.smem_decayed.data()), SmemLayoutDecayed{});
-    auto cta_tme   = params.tme_workspace_decayed.get_slice(_0{});
-    auto tS        = group_modes<0, 3>(cta_tme.partition_S(s_decayed));
-    auto tG        = group_modes<0, 3>(cta_tme.partition_D(g_decayed));
-    copy(params.tme_workspace_decayed, tS(_, 0), tG(_, int32_t(record)));
-
-    auto g_k_restored =
-        params.tme_workspace_k_restored.get_tme_tensor(make_shape(Int<kChunk>{}, Int<kHeadDim>{}, outer));
-    // Staged 3-mode view like the decayed store: the swizzle maps stage 0
-    // rows into the pad's first 4 KiB.
-    auto s_k_restored = make_tensor(make_smem_ptr(shared_storage.smem_k_restored.data()), SmemLayoutKInverse{});
-    auto cta_tme_kr   = params.tme_workspace_k_restored.get_slice(_0{});
-    auto tKS          = group_modes<0, 3>(cta_tme_kr.partition_S(s_k_restored));
-    auto tKG          = group_modes<0, 3>(cta_tme_kr.partition_D(g_k_restored));
-    copy(params.tme_workspace_k_restored, tKS(_, 0), tKG(_, int32_t(record)));
+    auto thr_copy_s2g = params.tme_workspace_decayed.get_slice(_0{});
+    auto bSG_sDecayed = group_modes<0, 3>(thr_copy_s2g.partition_S(s_decayed));
+    auto bSG_gDecayed = group_modes<0, 3>(thr_copy_s2g.partition_D(g_decayed));
+    copy(params.tme_workspace_decayed, bSG_sDecayed(_, 0), bSG_gDecayed(_, int32_t(record)));
 
     tme_store_arrive();
   }
@@ -800,6 +735,24 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
       g_total[vec_iter] = load_qk_vec4(sGCumsum, kChunk - 1, thread_col_lo + vec_slot * VecSize);
     }
 
+    // Issue every row's loads before the first store: the compiler cannot
+    // prove the source and destination smem tiles disjoint, so a per-row
+    // load/store loop serializes one smem round trip per row.
+    float4 q_in[RowsPerThread][VectorsPerThread];
+    float4 k_in[RowsPerThread][VectorsPerThread];
+    float4 gate_in[RowsPerThread][VectorsPerThread];
+    MUTE_UNROLL
+    for (int r = 0; r < RowsPerThread; ++r) {
+      int row = r * RowsPerWave + warp_idx * RowsPerWarp + row_in_warp;
+      MUTE_UNROLL
+      for (int vec_iter = 0; vec_iter < VectorsPerThread; ++vec_iter) {
+        int col_base         = thread_col_lo + ((vec_iter + row_in_warp) % VectorsPerThread) * VecSize;
+        q_in[r][vec_iter]    = load_qk_vec4(sQ, row, col_base);
+        k_in[r][vec_iter]    = load_qk_vec4(sK, row, col_base);
+        gate_in[r][vec_iter] = load_qk_vec4(sGCumsum, row, col_base);
+      }
+    }
+
     MUTE_UNROLL
     for (int r = 0; r < RowsPerThread; ++r) {
       int row = r * RowsPerWave + warp_idx * RowsPerWarp + row_in_warp;
@@ -808,7 +761,7 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
       //   MP31: blocked by row class - K 0-15 in physical rows 0..15 and the
       //     matching Q 0-15 in physical rows 16..31.  Because the MP31 32x32
       //     C ownership pairs physical rows r/r+16 inside one warp, every warp
-      //     then owns four KKT rows (acc[0..3]) and four P rows (acc[4..7]);
+      //     then owns four KKT rows (tCrAcc[0..3]) and four P rows (tCrAcc[4..7]);
       //     see compute_inverse_and_p for the re-derived scatter.
       //   MP32 (M32N32, C rows [0,16) to warps 0/1, [16,32) to warps 2/3):
       //     Q 0-15 in the top half and K 0-15 in the bottom half, which gives
@@ -820,9 +773,9 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
         int vec_slot = (vec_iter + row_in_warp) % VectorsPerThread;
         int col_base = thread_col_lo + vec_slot * VecSize;
 
-        float4 q    = load_qk_vec4(sQ, row, col_base);
-        float4 k    = load_qk_vec4(sK, row, col_base);
-        float4 gate = load_qk_vec4(sGCumsum, row, col_base);
+        float4 q    = q_in[r][vec_iter];
+        float4 k    = k_in[r][vec_iter];
+        float4 gate = gate_in[r][vec_iter];
 
         // 0 * rcp(0 + eps) stays finite for the inactive rows.
         float4 k_inverse  = simd::vmul(k, rcp_native(simd::vadd(gate, simd::splat4(kReciprocalEps))));
@@ -831,27 +784,30 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
         store_qk_vec4(sDecayed, q_row, col_base, simd::vmul(q, gate));
         store_qk_vec4(sDecayed, k_row, col_base, simd::vmul(k, gate));
         store_qk_vec4(sKInverse, row, col_base, k_inverse);
-        // The workspace keeps k_restored with its headDim axis in the order
-        // MP31's PermuteN states.  K2 then publishes the state with 16
-        // *consecutive* smem slots per row (one 32 B vector store) instead of 16
-        // stride-8 scalar stores.  Costs three extra scalar stores here (once per
-        // chunk/head) to save them in the hot K2 loop (per V tile).
-        MUTE_UNROLL
-        for (int i = 0; i < VecSize; ++i) {
-          int const h                       = col_base + i;
-          int const slot                    = LogicalToSlot{}(h);
-          sKRestored(make_coord(row, slot)) = static_cast<Element>(reinterpret_cast<float const*>(&k_restored)[i]);
-        }
+        // k_restored is only ever read by the fold, so it is staged directly in
+        // the fold's B layout (head axis contiguous), NOT in the workspace tile
+        // frame - T is what reaches gmem, written back after the fold.  It is
+        // staged in NATURAL head order: a thread's four consecutive columns are
+        // address-contiguous there (verified against the layout for every
+        // lane/row), so the store vectorizes exactly like the decayed writes.
+        // The workspace's LogicalToSlot permutation moves to the fold's T
+        // writeback, which is scalar there either way.
+        store_qk_vec4(sKRestored, col_base, row, k_restored);
       }
     }
   }
 
-  // All four consumer warps: scatter the KKT matrix and stage P.  Under the
-  // blocked decayed row layout (K 0-15 in physical rows 0..15, Q 0-15 in
-  // physical rows 16..31) the MP31 32x32 C ownership gives every lane
-  // acc[0..3] on one of the K rows (M = l/8 + 4*warp) and acc[4..7] on the
-  // matching Q row (M = l/8 + 4*warp + 16), so each warp owns four KKT rows
-  // and four P rows and every warp writes into both matrices.
+  // All four consumer warps: the chunk epilogue - scatter the KKT matrix and
+  // stage P, hand both to warp 3 through the kkt pipeline, and once the
+  // inverse pipeline publishes the fold's A operand, fold it into
+  // k_restored (T = inverse_beta^T * k_restored) with one 32x128x16 SQMMA.
+  // Warp 3's solve, its A_rec wmma and the inverse publish all overlap the
+  // consumer squad's fold and the next chunk's scale.  Under the blocked decayed row layout
+  // (K 0-15 in physical rows 0..15, Q 0-15 in physical rows 16..31) the MP31
+  // 32x32 C ownership gives every lane tCrAcc[0..3] on one of the K rows
+  // (M = l/8 + 4*warp) and tCrAcc[4..7] on the matching Q row (M = l/8 + 4*warp +
+  // 16), so each warp owns four KKT rows and four P rows and every warp writes
+  // into both matrices.
   template <class ProblemSize, class WorkDesc>
   MUTLASS_DEVICE static void compute_inverse_and_p(SharedStorage&     shared_storage,
                                                    Params const&      params,
@@ -859,46 +815,36 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
                                                    WorkDesc const&    work_desc,
                                                    int                chunk_idx,
                                                    int                local_tid,
-                                                   bool               is_not_full_chunk,
-                                                   float              beta_prefetch,
-                                                   uint32_t&          inverse_free_phase) {
+                                                   Pipeline&          pipeline) {
     auto sDecayed  = make_tensor(make_smem_ptr(shared_storage.smem_decayed.data()), SmemLayoutDecayed{})(_, _, 0);
     auto sKInverse = make_tensor(make_smem_ptr(shared_storage.smem_k_inverse.data()), SmemLayoutKInverse{})(_, _, 0);
 
     TiledMmaQK tiled_mma;
     auto       thr_mma = tiled_mma.get_thread_slice(local_tid);
-    auto       acc     = partition_fragment_C(tiled_mma, make_shape(Int<2 * kChunk>{}, Int<2 * kChunk>{}));
-    static_assert(decltype(size(acc))::value == 8);
-    clear(acc);
+    auto       tCrAcc  = partition_fragment_C(tiled_mma, make_shape(Int<2 * kChunk>{}, Int<2 * kChunk>{}));
+    static_assert(decltype(size(tCrAcc))::value == 8);
+    clear(tCrAcc);
 
-    auto tSsDecayed  = thr_mma.partition_A(sDecayed);
-    auto tSsKInverse = thr_mma.partition_B(sKInverse);
-    auto tSrDecayed  = thr_mma.make_fragment_A(tSsDecayed);
-    auto tSrKInverse = thr_mma.make_fragment_B(tSsKInverse);
+    auto tCsDecayed  = thr_mma.partition_A(sDecayed);
+    auto tCsKInverse = thr_mma.partition_B(sKInverse);
+    auto tCrDecayed  = thr_mma.make_fragment_A(tCsDecayed);
+    auto tCrKInverse = thr_mma.make_fragment_B(tCsKInverse);
 
     // Only K-inverse rows 0..15 are initialized.  They produce the valid C
     // columns 0..15; columns 16..31 are intentionally computed and discarded.
-    gemm(tiled_mma, acc, tSrDecayed, tSrKInverse, acc);
+    gemm(tiled_mma, tCrAcc, tCrDecayed, tCrKInverse, tCrAcc);
     mate::warpsquad_commit_batch();
     mate::warpsquad_wait<0>();
 
-    int warp_idx = mutlass::canonical_warp_idx() - ConsumerWarpBase;
-    int lane     = local_tid % mutlass::NumThreadsPerWarp;
-    // Loaded at the top of the chunk, before the pipeline wait, so its global
-    // memory latency is not exposed on the KKT scatter's chain.
-    float beta_lane = beta_prefetch;
-
-    int64_t  record = Workspace::record(problem_size, work_desc, chunk_idx);
-    Element* gP     = params.workspace.p + record * Workspace::RecordStride;
-    auto     matrix = make_tensor(make_smem_ptr(shared_storage.smem_inverse_workspace.matrix),
+    auto matrix = make_tensor(make_smem_ptr(shared_storage.smem_inverse_workspace.matrix),
                               typename CollectiveInverseNxN::SmemLayout{});
-    auto     cC     = make_identity_tensor(make_shape(Int<2 * kChunk>{}, Int<2 * kChunk>{}));
-    auto     tCc    = thr_mma.partition_C(cC);
+    auto cC     = make_identity_tensor(make_shape(Int<2 * kChunk>{}, Int<2 * kChunk>{}));
+    auto tCc    = thr_mma.partition_C(cC);
     // MP31 32x32 C ownership pairs physical rows r and r+16 inside one warp.
     // With the blocked decayed layout those two rows are one K row and the
-    // matching Q row, so every lane holds acc[0..3] on a KKT row and acc[4..7]
-    // on a P row.  acc[0]/acc[1] (acc[4]/acc[5]) are the two valid columns
-    // l%8 and l%8+8; acc[2..3] (acc[6..7]) are columns >= 16 and are dropped.
+    // matching Q row, so every lane holds tCrAcc[0..3] on a KKT row and tCrAcc[4..7]
+    // on a P row.  tCrAcc[0]/tCrAcc[1] (tCrAcc[4]/tCrAcc[5]) are the two valid columns
+    // l%8 and l%8+8; tCrAcc[2..3] (tCrAcc[6..7]) are columns >= 16 and are dropped.
     // Scatter plan (identity tensor dump of partition_C):
     //   warp w, lane l: KKT row = l/8 + 4w (0..15), P row = l/8 + 4w (0..15),
     //   columns l%8 and l%8+8.  Warp w therefore covers rows 4w..4w+3 of both
@@ -911,38 +857,36 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
       // after the gemm above and far below the decayed producer_commit in
       // consumer_loop, which is what keeps the store warp's full barrier
       // satisfiable while the warps block.
-      named_barrier_wait(PrepareBarrier::KktFree, inverse_free_phase);
-      inverse_free_phase ^= 1u;
+      pipeline.kkt.producer_acquire(pipeline.kkt_write);
 
-      int   k_row                       = int(get<0>(tCc(0)));
-      int   col_lo                      = int(get<1>(tCc(0)));
-      int   col_hi                      = int(get<1>(tCc(1)));
-      float beta_row                    = __shfl_sync(uint32_t(-1), beta_lane, k_row, mutlass::NumThreadsPerWarp);
-      matrix(make_coord(k_row, col_lo)) = k_row == col_lo ? 1.0f : (k_row > col_lo ? acc(0) * beta_row : 0.0f);
-      matrix(make_coord(k_row, col_hi)) = k_row == col_hi ? 1.0f : (k_row > col_hi ? acc(1) * beta_row : 0.0f);
+      int k_row  = int(get<0>(tCc(0)));
+      int col_lo = int(get<1>(tCc(0)));
+      int col_hi = int(get<1>(tCc(1)));
+      // The writers commit the bare KKT product: beta is no longer folded in
+      // here.  The solve warp stages beta on the matrix diagonal right before
+      // the substitution (see CollectiveLowerTriangularInverseNxN), which takes
+      // the beta global load, its sigmoid and the per-element beta shuffle out
+      // of this scatter's dependency chain.  The diagonal and the upper triangle
+      // are dead - the substitution reads the strictly lower part - but the
+      // float4 reads that span them have to stay finite, so they are zeroed.
+      matrix(make_coord(k_row, col_lo)) = k_row > col_lo ? tCrAcc(0) : 0.0f;
+      matrix(make_coord(k_row, col_hi)) = k_row > col_hi ? tCrAcc(1) : 0.0f;
 
       // The solve itself now runs on the inverse warp (producer_inverse_loop).
-      // All four writers rendezvous, then hand the matrix over and wait for
-      // KktFree before their next scatter (see above).
+      // All four writers publish the matrix; the next scatter waits for
+      // the inverse warp to release this kkt stage.
     }
 
     {
-      // Publishing P straight from the MMA fragment costs eight scattered
-      // 2-byte global stores per thread. The fragment's (row, col) pairs are
-      // spread over the whole 512-byte record and col_hi = col_lo + 8, so one
-      // warp store instruction lands on roughly sixteen different 32-byte rows
-      // and writes only 2 bytes into each: the tile is produced by ~256 partial
-      // row writes instead of 16 full ones, and every partially written line
-      // forces L2 into a read-modify-write. Stage the tile in smem instead and
-      // publish it as one contiguous 8-byte store per lane.
-      auto sP         = make_tensor(make_smem_ptr(shared_storage.smem_p_stage.data()), PStagingLayout{});
-      int  actual_len = work_desc.actual_len(chunk_idx);
-
-      // P rows come from acc[4..7] (Q rows physical 16..31).
-      int     p_row  = int(get<0>(tCc(4))) - kChunk;
-      int     col_lo = int(get<1>(tCc(4)));
-      int     col_hi = int(get<1>(tCc(5)));
-      float4  values = *reinterpret_cast<float4 const*>(&acc(4));
+      // Staging P in smem lets warp 3 read whole rows for its A_rec = P @ inv
+      // wmma; the p field is entirely warp 3's job now, so there is no
+      // consumer-side drain at all.  P rows come from tCrAcc[4..7] (Q rows
+      // physical 16..31).
+      auto    sP       = make_tensor(make_smem_ptr(shared_storage.smem_p_stage.data()), PStagingLayout{});
+      int     p_row    = int(get<0>(tCc(4))) - kChunk;
+      int     p_col_lo = int(get<1>(tCc(4)));
+      int     p_col_hi = int(get<1>(tCc(5)));
+      float4  values   = *reinterpret_cast<float4 const*>(&tCrAcc(4));
       Element packed[VecSize];
       simd::store_float4_to_packed4_rn(packed, values);
       // No clearing pass is needed (and one is actively harmful): the fragment
@@ -950,33 +894,72 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
       // for the upper triangle, and the four warps land in each other's slices.
       // A "clear my own slice first" pass therefore races with another warp's
       // scatter and can wipe values that were just written.
-      sP(make_coord(p_row, col_lo)) = p_row < actual_len && p_row >= col_lo ? packed[0] : Element(0.0f);
-      sP(make_coord(p_row, col_hi)) = p_row < actual_len && p_row >= col_hi ? packed[1] : Element(0.0f);
+      // Rows past actual_len are already zero out of normalize_qk, so the QK product is
+      // zero there; only the causal mask is needed here.
+      sP(make_coord(p_row, p_col_lo)) = p_row >= p_col_lo ? packed[0] : Element(0.0f);
+      sP(make_coord(p_row, p_col_hi)) = p_row >= p_col_hi ? packed[1] : Element(0.0f);
 
-      __syncwarp();
-      if (lane == 0) {
-        named_barrier_arrive_and_wait(PrepareBarrier::KktReady);
+      // Hand the matrix and the staged P tile to warp 3: the rendezvous
+      // completes only when all four warps have arrived, so the solve sees
+      // every writer's scatter.  The squad then waits for warp 3 to have the
+      // fold's A operand staged.
+      commit_warp(pipeline.kkt, pipeline.kkt_write);
+      ++pipeline.kkt_write;
+      pipeline.inverse.consumer_wait(pipeline.inverse_read);
+    }
+
+    // ---- the fold: T = inverse_beta^T * k_restored on the SQMMA --------------
+    // One 16x128x16 tile in one 32x128x16 atom: M = the chunk token, N = the
+    // head axis (all 128 in one atom), K = the contraction.  C's coordinates are
+    // (chunk token, workspace slot), so it lands in the tile directly.
+    {
+      auto sInverseBeta = make_tensor(make_smem_ptr(shared_storage.smem_inverse_beta.data()), SmemLayoutInverseBeta{});
+      auto sKRestore    = make_tensor(make_smem_ptr(shared_storage.smem_k_restored.data()), SmemLayoutKRestore{});
+      TiledMmaKRInv tiled_mma_kr_inv;
+      auto          thr_mma_kr_inv = tiled_mma_kr_inv.get_thread_slice(local_tid);
+      auto          tCrA           = thr_mma_kr_inv.make_fragment_A(thr_mma_kr_inv.partition_A(sInverseBeta));
+      auto          tCrB           = thr_mma_kr_inv.make_fragment_B(thr_mma_kr_inv.partition_B(sKRestore));
+      auto tCrAccKRInv = partition_fragment_C(tiled_mma_kr_inv, make_shape(Int<kNPadKRInv>{}, Int<kHeadDim>{}));
+      static_assert(decltype(size(tCrAccKRInv))::value ==
+                    kNPadKRInv * kHeadDim / (NumConsumerWarps * mutlass::NumThreadsPerWarp));
+      auto cKRInv   = make_identity_tensor(make_shape(Int<kNPadKRInv>{}, Int<kHeadDim>{}));
+      auto tCcKRInv = thr_mma_kr_inv.partition_C(cKRInv);
+      clear(tCrAccKRInv);
+      gemm(tiled_mma_kr_inv, tCrAccKRInv, tCrA, tCrB, tCrAccKRInv);
+      mate::warpsquad_commit_batch();
+      mate::warpsquad_wait<0>();
+      release_warp(pipeline.inverse, pipeline.inverse_read);
+      ++pipeline.inverse_read;
+      // C's columns are NATURAL head indices (the B tile is staged in natural
+      // order), and the workspace's LogicalToSlot permutation is applied at
+      // the gmem writeback.  With C's ownership
+      // (probed) m = (t/8)%4 + 4*(t/32), n = (t%8) + 8*v0 + 16*v1 in the tiled
+      // MMA's own thread index t = local_tid, and slot(n) = 8*(n%16) + n/16 =
+      // 8*t0 + 64*v0 + v1, so each thread's sixteen valid values land in TWO
+      // runs of eight consecutive slots, and the writeback is two packed
+      // 16-byte gmem stores per thread.  That is the PermuteN contract doing
+      // double duty: the frame that gives K2's state lane 16 consecutive slots
+      // also gives this writeback 8+8.
+      {
+        // The tiled MMA's thread index is local_tid (0..127), NOT the lane:
+        // t = t0 + 8*t1 + 32*t2, m = t1 + 4*t2, n = t0 + 8*v0 + 16*v1, and
+        // slot(n) = 8*(n%16) + n/16 = 8*t0 + 64*v0 + v1.
+        int const m     = ((local_tid >> 3) & 3) + 4 * (local_tid >> 5);
+        int const slot0 = 8 * (local_tid & 7);
+        // tCrAcc(2*v1) / tCrAcc(2*v1+1) are (v0=0) / (v0=1): run A covers slots
+        // slot0..slot0+7, run B slots slot0+64..slot0+71.
+        alignas(16) Element run_a[kChunk / 2];
+        alignas(16) Element run_b[kChunk / 2];
+        MUTLASS_PRAGMA_UNROLL
+        for (int v1 = 0; v1 < kChunk / 2; ++v1) {
+          run_a[v1] = Element(tCrAccKRInv(2 * v1));
+          run_b[v1] = Element(tCrAccKRInv(2 * v1 + 1));
+        }
+        int32_t const record = Workspace::record(problem_size, work_desc, chunk_idx);
+        auto          gT     = make_tensor(make_gmem_ptr(params.workspace.k_restored), GmemLayoutKRestored{});
+        *reinterpret_cast<uint4*>(&gT(m, slot0, record))      = *reinterpret_cast<uint4 const*>(run_a);
+        *reinterpret_cast<uint4*>(&gT(m, slot0 + 64, record)) = *reinterpret_cast<uint4 const*>(run_b);
       }
-      __syncwarp();
-      // Draining the staged tile is a pure permutation of the 256 cells, so the
-      // two warps that own the contiguous gmem slices can do it alone; the
-      // writer warps are already past their contribution.
-      if (warp_idx >= 2) {
-        int      p_lane = (warp_idx - 2) * mutlass::NumThreadsPerWarp + lane;
-        auto*    sPFlat = shared_storage.smem_p_stage.data();
-        Element* gPFlat = gP + p_lane * kPStagePerLane;
-        simd::store_float4_to_packed4_rn(gPFlat, simd::load_packed4_as_float4(sPFlat + p_lane * kPStagePerLane));
-      }
-      // No second rendezvous is needed.  Reuse of the staging tile is now
-      // ordered by a real barrier rather than only by timing: all four warps
-      // must rendezvous at the next chunk's KktReady before any of them
-      // can reach the next P scatter, and the two writer warps (0/1) get there
-      // only after the two drain warps (2/3) have finished this read.  The
-      // writer warps are already past their own contribution, so they skip the
-      // drain here and block at the next KktReady instead.  (The
-      // warpsquad_wait below is __musa_tce_wait_group, an async wait on the
-      // tensor compute engine, not a warp rendezvous, so it does not order the
-      // staging tile by itself.)
     }
   }
 
@@ -1000,57 +983,47 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
         make_tensor(make_smem_ptr(shared_storage.smem_norm_q.data() + raw_stage * kRawTileElems), NormLayout{});
     auto sNormK =
         make_tensor(make_smem_ptr(shared_storage.smem_norm_k.data() + raw_stage * kRawTileElems), NormLayout{});
-    auto sDecayed   = make_tensor(make_smem_ptr(shared_storage.smem_decayed.data()), SmemLayoutDecayed{})(_, _, 0);
-    auto sKInverse  = make_tensor(make_smem_ptr(shared_storage.smem_k_inverse.data()), SmemLayoutKInverse{})(_, _, 0);
-    auto sKRestored = make_tensor(make_smem_ptr(shared_storage.smem_k_restored.data()), SmemLayoutKRestoredTile{});
+    auto sDecayed  = make_tensor(make_smem_ptr(shared_storage.smem_decayed.data()), SmemLayoutDecayed{})(_, _, 0);
+    auto sKInverse = make_tensor(make_smem_ptr(shared_storage.smem_k_inverse.data()), SmemLayoutKInverse{})(_, _, 0);
+    // The scale pass stages k_restored in the fold's B layout; the fold writes
+    // T directly to the workspace gmem frame.
+    auto sKRestored = make_tensor(make_smem_ptr(shared_storage.smem_k_restored.data()), SmemLayoutKRestore{});
 
     {
-      int  actual_len        = work_desc.actual_len(chunk_idx);
-      bool is_not_full_chunk = actual_len < kChunk;
-
-      // Issue the beta load before the pipeline wait.  It is a dependent global
-      // load feeding the KKT scatter, and the wait below covers its latency
-      // instead of the scatter's dependency chain paying for it.  All four
-      // consumer warps scatter KKT rows now, so all four load beta.
-      float beta_prefetch = load_beta_register(params, problem_size, work_desc, chunk_idx, lane, is_not_full_chunk);
-
-      NormRing::wait(pipeline.norm_read);
+      // The decayed tile is reusable once the store warp's TMA has drained;
+      // k_restored is consumed by the fold and written directly to gmem.
+      pipeline.decayed.producer_acquire(pipeline.decayed_write);
+      pipeline.norm.consumer_wait(pipeline.norm_read);
       scale_normalized_qk(sNormK, sNormQ, sGCumsum, sDecayed, sKInverse, sKRestored, thread_idx);
 
       // The fused pass is done reading the norm tiles, so release them and
       // publish the decayed tile.  That release is also what frees the raw
       // tiles: they ARE the norm tiles, normalized in place, so the producer's
-      // NormRing::wait_empty covers the raw stage as well.
-      NormRing::release(pipeline.norm_read);
-      DecayedReady::publish(pipeline.decayed_write);
+      // norm.producer_acquire covers the raw stage as well.
+      release_warp(pipeline.norm, pipeline.norm_read);
+      commit_warp(pipeline.decayed, pipeline.decayed_write);
       ++pipeline.norm_read;
       ++pipeline.decayed_write;
 
-      // The consumer squad's store warp issues the TMA store as soon as all four
-      // warps have committed the tile, then finishes its P epilogue while the
-      // TMA runs, and only then waits for it and releases the slot.  The release
-      // is what gates the next chunk's scale, and it no longer depends on the
-      // inverse solve at all.
+      // The consumer squad's store warp issues the decayed TMA store as soon
+      // as all four warps have published the tile, then runs the epilogue
+      // while the TMA runs.  The fold writes k_restored directly to gmem; only
+      // the decayed TME transaction needs to drain before reuse.
       int warp_idx_c = mutlass::canonical_warp_idx() - ConsumerWarpBase;
       if (warp_idx_c == StoreConsumerWarp) {
-        DecayedReady::wait(pipeline.decayed_read);
+        pipeline.decayed.consumer_wait(pipeline.decayed_read);
         int32_t records = Components::workspace_records(problem_size);
-        store_decayed(shared_storage, params, problem_size, work_desc, chunk_idx, records * problem_size.H);
+        store_decayed_tile(shared_storage, params, problem_size, work_desc, chunk_idx, records * problem_size.H);
       }
 
-      compute_inverse_and_p(shared_storage,
-                            params,
-                            problem_size,
-                            work_desc,
-                            chunk_idx,
-                            thread_idx,
-                            is_not_full_chunk,
-                            beta_prefetch,
-                            pipeline.inverse_free_phase);
+      compute_inverse_and_p(shared_storage, params, problem_size, work_desc, chunk_idx, thread_idx, pipeline);
 
       if (warp_idx_c == StoreConsumerWarp) {
         __syncwarp();
-        tme_store_wait();
+        if (lane == 0) {
+          tme_store_wait();
+          pipeline.decayed.consumer_release(pipeline.decayed_read);
+        }
         __syncwarp();
         ++pipeline.decayed_read;
       }
@@ -1070,23 +1043,25 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
     {
       int  actual_len        = work_desc.actual_len(chunk_idx);
       bool is_not_full_chunk = actual_len < kChunk;
-      NormRing::wait_empty(pipeline.norm_write);
-      Element* s_raw = shared_storage.smem_norm_q.data() + RawQRing::stage(pipeline.load_q_write) * kRawTileElems;
-      tme_load_raw_issue<RawQRing>(params.tme_q,
-                                   raw_tokens(problem_size, work_desc, chunk_idx),
-                                   int(problem_size.B) * int(problem_size.T),
-                                   work_desc.qk_head_idx,
-                                   problem_size.Hqk,
-                                   s_raw,
-                                   pipeline.load_q_write);
-      tme_load_raw_wait<RawQRing>(pipeline.load_q_read);
+      pipeline.norm.producer_acquire(pipeline.norm_write);
+      Element* s_raw = shared_storage.smem_norm_q.data() + pipeline.load_q_write.index() * kRawTileElems;
+      tme_load_raw_issue(params.tme_q,
+                         raw_tokens(problem_size, work_desc, chunk_idx),
+                         int(problem_size.B) * int(problem_size.T),
+                         work_desc.qk_head_idx,
+                         problem_size.Hqk,
+                         s_raw,
+                         pipeline.load_q,
+                         pipeline.load_q_write);
+      pipeline.load_q.consumer_wait(pipeline.load_q_read);
 
       normalize_qk(s_raw, params.scale, actual_len, is_not_full_chunk);
 
       // Publish the norm tile once this warp's fill is visible to the others.
       __syncwarp();
-      NormRing::publish(pipeline.norm_write);
+      commit_warp(pipeline.norm, pipeline.norm_write);
       __syncwarp();
+      release_warp(pipeline.load_q, pipeline.load_q_read);
       ++pipeline.load_q_write;
       ++pipeline.load_q_read;
       ++pipeline.norm_write;
@@ -1106,23 +1081,25 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
     {
       int  actual_len        = work_desc.actual_len(chunk_idx);
       bool is_not_full_chunk = actual_len < kChunk;
-      NormRing::wait_empty(pipeline.norm_write);
-      Element* s_raw = shared_storage.smem_norm_k.data() + RawKRing::stage(pipeline.load_k_write) * kRawTileElems;
-      tme_load_raw_issue<RawKRing>(params.tme_k,
-                                   raw_tokens(problem_size, work_desc, chunk_idx),
-                                   int(problem_size.B) * int(problem_size.T),
-                                   work_desc.qk_head_idx,
-                                   problem_size.Hqk,
-                                   s_raw,
-                                   pipeline.load_k_write);
-      tme_load_raw_wait<RawKRing>(pipeline.load_k_read);
+      pipeline.norm.producer_acquire(pipeline.norm_write);
+      Element* s_raw = shared_storage.smem_norm_k.data() + pipeline.load_k_write.index() * kRawTileElems;
+      tme_load_raw_issue(params.tme_k,
+                         raw_tokens(problem_size, work_desc, chunk_idx),
+                         int(problem_size.B) * int(problem_size.T),
+                         work_desc.qk_head_idx,
+                         problem_size.Hqk,
+                         s_raw,
+                         pipeline.load_k,
+                         pipeline.load_k_write);
+      pipeline.load_k.consumer_wait(pipeline.load_k_read);
 
       normalize_qk(s_raw, 1.0f, actual_len, is_not_full_chunk);
 
       // Publish the norm tile once this warp's fill is visible to the others.
       __syncwarp();
-      NormRing::publish(pipeline.norm_write);
+      commit_warp(pipeline.norm, pipeline.norm_write);
       __syncwarp();
+      release_warp(pipeline.load_k, pipeline.load_k_read);
       ++pipeline.load_k_write;
       ++pipeline.load_k_read;
       ++pipeline.norm_write;
@@ -1140,32 +1117,37 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
                                                 int                chunk_idx) {
     (void)thread_idx;
     {
-      NormRing::wait_empty(pipeline.norm_write);
-      Element* s_raw = shared_storage.smem_g_cumsum.data() + RawGRing::stage(pipeline.load_g_write) * kRawTileElems;
-      tme_load_raw_issue<RawGRing>(params.tme_g,
-                                   raw_tokens(problem_size, work_desc, chunk_idx),
-                                   int(problem_size.B) * int(problem_size.T),
-                                   work_desc.head_idx,
-                                   problem_size.H,
-                                   s_raw,
-                                   pipeline.load_g_write);
-      tme_load_raw_wait<RawGRing>(pipeline.load_g_read);
+      pipeline.norm.producer_acquire(pipeline.norm_write);
+      Element* s_raw = shared_storage.smem_g_cumsum.data() + pipeline.load_g_write.index() * kRawTileElems;
+      tme_load_raw_issue(params.tme_g,
+                         raw_tokens(problem_size, work_desc, chunk_idx),
+                         int(problem_size.B) * int(problem_size.T),
+                         work_desc.head_idx,
+                         problem_size.H,
+                         s_raw,
+                         pipeline.load_g,
+                         pipeline.load_g_write);
+      pipeline.load_g.consumer_wait(pipeline.load_g_read);
 
       compute_g_cumsum(shared_storage, s_raw, params, problem_size, work_desc, chunk_idx);
 
       // Publish the norm tile once this warp's fill is visible to the others.
       __syncwarp();
-      NormRing::publish(pipeline.norm_write);
+      commit_warp(pipeline.norm, pipeline.norm_write);
       __syncwarp();
+      release_warp(pipeline.load_g, pipeline.load_g_read);
       ++pipeline.load_g_write;
       ++pipeline.load_g_read;
       ++pipeline.norm_write;
     }
   }
 
-  // Producer squad warp 3 (global warp 3): the KKT inverse, and nothing else.
-  // The TMA store lives in the consumer squad, so this warp has no pipeline
-  // role at all and its whole chunk body is the handshake + solve + publish.
+  // Producer squad warp 3 (global warp 3): the KKT inverse solve, the fold's
+  // A-operand staging, the P-side epilogue (A_rec = P @ inv on ONE warp's
+  // wmma) and the inverse publish - and nothing else.  The consumer squad
+  // hands KKT and P over through the kkt pipeline. This warp solves and
+  // publishes inverse_beta through the inverse pipeline, then computes A_rec
+  // while the squad folds, and releases the kkt stage after its final read.
   template <class ProblemSize, class WorkDesc>
   MUTLASS_DEVICE static void producer_inverse_loop(SharedStorage&     shared_storage,
                                                    Params const&      params,
@@ -1178,26 +1160,116 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
     int lane = mutlass::canonical_lane_idx();
     {
       bool is_not_full_chunk = work_desc.actual_len(chunk_idx) < kChunk;
-      // Issued before the handshake wait, exactly like the consumers' beta
-      // prefetch: the wait below then covers the global load's latency.  Same
-      // load, same value, same lane indexing as the KKT warps' scatter uses.
+      // Issued before the handshake wait: the wait below then covers the global
+      // load's latency, and this warp's own lane indexing is the one the solve's
+      // row scaling wants (lane l holds beta of token l for l < kChunk).
       float beta_lane = load_beta_register(params, problem_size, work_desc, chunk_idx, lane, is_not_full_chunk);
 
       CollectiveInverseNxN inverse_nxn;
       int64_t              record      = Workspace::record(problem_size, work_desc, chunk_idx);
+      Element*             gP          = params.workspace.p + record * Workspace::RecordStride;
       Element*             gInverseOut = params.workspace.inverse + record * Workspace::RecordStride;
+      // The hand-off wait lives here, not inside the collective: all four
+      // consumer warps commit the kkt stage after their scatter, and every
+      // lane of this warp waits that phase (a phase test is non-destructive,
+      // exactly like the pipeline's full-barrier waits), so no extra __syncwarp
+      // is needed before the lanes that read the matrix.  solve_columns then
+      // stages this lane's beta on its own diagonal before the substitution.
+      pipeline.kkt.consumer_wait(pipeline.kkt_read);
+      pipeline.inverse.producer_acquire(pipeline.inverse_write);
       // lane, not the block-wide tid: only lanes [0, 16) are in the solve.
-      inverse_nxn.solve_columns(
-          shared_storage.smem_inverse_workspace, beta_lane, KktReadyWait{pipeline.inverse_ready_phase}, lane);
-      inverse_nxn.publish_solution(shared_storage.smem_inverse_workspace, gInverseOut, lane);
-      pipeline.inverse_ready_phase ^= 1u;
+      inverse_nxn.solve_columns(shared_storage.smem_inverse_workspace, beta_lane, lane);
+
+      // Only this warp has the finished inverse in its own write order, so it
+      // stages the whole 16x16 tile itself (256 elements over 32 lanes); the
+      // inverse pipeline commit below publishes it to the consumer squad's
+      // fold.
+      {
+        auto sInverseBeta =
+            make_tensor(make_smem_ptr(shared_storage.smem_inverse_beta.data()), SmemLayoutInverseBeta{});
+        float const*  sol         = shared_storage.smem_inverse_workspace.solution;
+        constexpr int kStageIters = kChunk * kChunk / mutlass::NumThreadsPerWarp;
+        // Read the whole tile before the first store so the loads are not
+        // serialized behind stores the compiler cannot disambiguate.
+        float staged[kStageIters];
+        MUTLASS_PRAGMA_UNROLL
+        for (int t = 0; t < kStageIters; ++t) {
+          int const e = lane + t * mutlass::NumThreadsPerWarp;
+          int const l = e / kChunk;  // A's M: row l of inverse_beta^T (rows >= kChunk are dropped)
+          int const i = e % kChunk;  // A's K: the contraction index
+          staged[t]   = l < kChunk ? sol[l * CollectiveInverseNxN::SolutionStride + i] : 0.0f;
+        }
+        MUTLASS_PRAGMA_UNROLL
+        for (int t = 0; t < kStageIters; ++t) {
+          int const e                                      = lane + t * mutlass::NumThreadsPerWarp;
+          sInverseBeta(make_coord(e / kChunk, e % kChunk)) = static_cast<Element>(staged[t]);
+        }
+      }
+      commit_warp(pipeline.inverse, pipeline.inverse_write);
+      ++pipeline.inverse_write;
+
+      // ---- A_rec = P @ inv on one warp's wmma (m16n16k16, layout probed) -----
+      {
+        using AtomPInv   = conditional_t<is_same_v<Element, mutlass::bfloat16_t>,
+                                         mute::MP31_16x16x16_F32BF16BF16F32<mute::TCE::Major::K, mute::TCE::Major::K>,
+                                         mute::MP31_16x16x16_F32F16F16F32<mute::TCE::Major::K, mute::TCE::Major::K>>;
+        auto         sP  = make_tensor(make_smem_ptr(shared_storage.smem_p_stage.data()), PStagingLayout{});
+        float const* sol = shared_storage.smem_inverse_workspace.solution;
+        int const    m0  = lane >> 2;
+        int const    k0  = (lane & 3) * 2;
+        // A = P, K-major: lane owns rows m0 and m0+8, the k pairs (k0, k0+8) -
+        // four packed 4-byte loads straight out of the staged bf16 tile (P is
+        // cast once, at scatter time, not here).
+        uint32_t a_frg[4];
+        a_frg[0] = *reinterpret_cast<uint32_t const*>(&sP(make_coord(m0, k0)));
+        a_frg[1] = *reinterpret_cast<uint32_t const*>(&sP(make_coord(m0, k0 + 8)));
+        a_frg[2] = *reinterpret_cast<uint32_t const*>(&sP(make_coord(m0 + 8, k0)));
+        a_frg[3] = *reinterpret_cast<uint32_t const*>(&sP(make_coord(m0 + 8, k0 + 8)));
+        // B = inv, K-major: the same ownership on (n, k).  The solution's row n
+        // is the inverse's column n, so a k pair is one contiguous float2 -
+        // one bf16 convert on the way into the wmma, the same rounding the
+        // fold's A operand sees.
+        uint32_t b_frg[4];
+        MUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < 4; ++i) {
+          int const          n = m0 + (i >> 1) * 8;
+          int const          k = k0 + (i & 1) * 8;
+          float2 const       f = *reinterpret_cast<float2 const*>(sol + n * CollectiveInverseNxN::SolutionStride + k);
+          alignas(4) Element e[2] = {static_cast<Element>(f.x), static_cast<Element>(f.y)};
+          b_frg[i]                = *reinterpret_cast<uint32_t const*>(e);
+        }
+        float c_frg[8] = {};
+        AtomPInv::fma(reinterpret_cast<int32_t*>(c_frg),
+                      reinterpret_cast<int32_t const*>(a_frg),
+                      reinterpret_cast<int32_t const*>(b_frg),
+                      reinterpret_cast<int32_t const*>(c_frg));
+        // C ownership: m = lane/8 + 4*v1, n = lane%8 + 8*v0.  Stage back into
+        // the P tile (its values are already in registers above), then drain
+        // whole rows with one 16-byte store per lane.
+        int const ct0 = lane & 7;
+        int const ct1 = lane >> 3;
+        MUTLASS_PRAGMA_UNROLL
+        for (int v = 0; v < 8; ++v) {
+          sP(make_coord(ct1 + (v >> 1) * 4, ct0 + (v & 1) * 8)) = static_cast<Element>(c_frg[v]);
+        }
+        __syncwarp();
+        int const j                                     = lane >> 1;
+        int const l0                                    = (lane & 1) * (kChunk / 2);
+        *reinterpret_cast<uint4*>(gP + j * kChunk + l0) = *reinterpret_cast<uint4 const*>(&sP(make_coord(j, l0)));
+      }
+
+      // Workspace::MatrixLayout keeps the contraction axis contiguous, so the
+      // lane-per-column drain is the strided (K-major) form.  The M-major form
+      // vectorizes that drain and becomes usable once the recurrence stops
+      // reading these rows (the fold's IP removal) or its staged [P; inverse]
+      // copy is taught the transposed frame.
+      static_assert(mute::is_constant<1, decltype(mute::stride<1>(typename Workspace::MatrixLayout{}))>::value,
+                    "publish_solution's major must match Workspace::MatrixLayout");
+      CollectiveInverseNxN::publish_solution(shared_storage.smem_inverse_workspace, gInverseOut, lane);
 
       // Hand the single-buffered inverse workspace back to the KKT warps.
-      __syncwarp();
-      if (lane == 0) {
-        named_barrier_arrive(PrepareBarrier::KktFree);
-      }
-      __syncwarp();
+      release_warp(pipeline.kkt, pipeline.kkt_read);
+      ++pipeline.kkt_read;
     }
   }
 };

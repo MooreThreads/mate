@@ -92,7 +92,9 @@ struct ChunkKdaPrepareKernel {
 
     mutlass::arch::allocate_async_barriers(sizeof(BarrierStorage));
     BarrierStorage* barrier_storage = reinterpret_cast<BarrierStorage*>(0);
-    CollectivePrepare::init_stage_barriers(barrier_storage, int(threadIdx.x));
+    if constexpr (arch_traits<ArchTag>::is_mp32) {
+      CollectivePrepare::init_stage_barriers(barrier_storage, thread_idx);
+    }
     Pipeline pipeline(barrier_storage);
 
     __syncthreads();

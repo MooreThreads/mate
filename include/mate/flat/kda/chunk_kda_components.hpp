@@ -81,6 +81,9 @@ struct ChunkKdaPrefillComponents {
   static constexpr bool NormalizeQK =
       mate::flat::find_option_t<mate::flat::Tag::NormalizeQK, std::true_type, Options_...>::value;
 
+  static constexpr bool CompensatedStateScale =
+      mate::flat::find_option_t<mate::flat::Tag::CompensatedStateScale, std::true_type, Options_...>::value;
+
   static constexpr int kChunk               = LogicalShape::Chunk;
   static constexpr int kHeadDim             = LogicalShape::HeadDim;
   static constexpr int kValueDim            = LogicalShape::ValueDim;
@@ -93,6 +96,14 @@ struct ChunkKdaPrefillComponents {
                 "a checkpoint-cadence build needs a positive multiple of the kernel chunk");
 
   using Workspace = ChunkKdaWorkspace<Element, kChunk, kHeadDim>;
+  MUTLASS_DEVICE static float encode_total(float log2_total) {
+    if constexpr (CompensatedStateScale) return Workspace::encode_total(log2_total);
+    return exp2f(log2_total);
+  }
+  MUTLASS_DEVICE static float apply_total(float encoded_total, float state) {
+    if constexpr (CompensatedStateScale) return Workspace::apply_total(encoded_total, state);
+    return encoded_total * state;
+  }
   using PrepareTileScheduler =
       ChunkKdaPrepareTileScheduler<LogicalShape, CuSeqlensElement, SchedulePolicy, Options_...>;
   using RecurrenceTileScheduler =

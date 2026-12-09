@@ -105,48 +105,45 @@ def _kda_checkpoint_rows(
 # ---------------------------------------------------------------------------
 # KDA prefill workspace: ONE allocation, chunk-major record layout.
 #
-# `chunk_kda` allocates a single buffer of shape (records, H, RecordStride) and
-# hands the kernels five views into it, so for each (chunk, head) record the
-# five fields are adjacent:
+# The prefill operator allocates a single buffer of shape
+# ``(records, H, RecordStride)`` and hands the kernels five views into it, so
+# for each ``(chunk, head)`` record the five fields are adjacent:
 #
 #   field          elements   bytes   byte offset in the record block
 #   decayed            4096    8192        0
 #   k_restored         2048    4096     8192
 #   p                   256     512    12288
 #   inverse             256     512    12800
-#   total               128     256    13312
+#   total (fp32)        128     512    13312
 #   ---------------------------------------------------------------
-#   RecordStride       6784   13568
+#   RecordStride       6912   13824
 #
 # Every field offset and the record stride are multiples of 256 B, so every
-# field of every record is 256 B aligned -- the alignment the TME descriptors
-# and robust copies need.
-#
-# These numbers mirror ChunkKdaWorkspace in
-# include/mate/flat/kda/chunk_kda_workspace.hpp; keep the two in sync.
-# All five fields are Element rows, so RecordStride is exactly the sum of the
-# five field sizes: 4096 + 2048 + 256 + 256 + 128 = 6784.
+# field of every record is 256 B aligned -- matching MUSA TME descriptor
+# alignment requirements. Keep these offsets synchronized with
+# ``include/mate/flat/kda/chunk_kda_workspace.hpp``.
 _KDA_WS_CHUNK = KDA_PREFILL_CHUNK_SIZE
 _KDA_WS_HEAD_DIM = KDA_PREFILL_HEAD_DIM
 _KDA_WS_DECAYED_ELEMENTS = 2 * _KDA_WS_CHUNK * _KDA_WS_HEAD_DIM
 _KDA_WS_KRESTORED_ELEMENTS = _KDA_WS_CHUNK * _KDA_WS_HEAD_DIM
 _KDA_WS_INVERSE_ELEMENTS = _KDA_WS_CHUNK * _KDA_WS_CHUNK
 _KDA_WS_P_ELEMENTS = _KDA_WS_CHUNK * _KDA_WS_CHUNK
-_KDA_WS_SCALE_ELEMENTS = _KDA_WS_HEAD_DIM  # elements in the `total` row
+_KDA_WS_SCALE_ELEMENTS = _KDA_WS_HEAD_DIM
 _KDA_WS_DECAYED_OFFSET = 0
 _KDA_WS_KRESTORED_OFFSET = _KDA_WS_DECAYED_OFFSET + _KDA_WS_DECAYED_ELEMENTS
-# `p` precedes `inverse` so the MP32 recurrence can read both as ONE 32-row tile:
-# rows 0..15 are P (the C rows owned by warps 0/1, which also own the decayed Q
-# rows, i.e. the output path) and rows 16..31 the inverse (warps 2/3, the K rows,
-# i.e. the U path).  The fields are the same size, so the order costs nothing.
 _KDA_WS_P_OFFSET = _KDA_WS_KRESTORED_OFFSET + _KDA_WS_KRESTORED_ELEMENTS
 _KDA_WS_INVERSE_OFFSET = _KDA_WS_P_OFFSET + _KDA_WS_P_ELEMENTS
 _KDA_WS_TOTAL_OFFSET = _KDA_WS_INVERSE_OFFSET + _KDA_WS_INVERSE_ELEMENTS
-_KDA_WS_RECORD_STRIDE = _KDA_WS_TOTAL_OFFSET + _KDA_WS_SCALE_ELEMENTS
+_KDA_WS_TOTAL_OFFSET_BYTES = _KDA_WS_TOTAL_OFFSET * 2
+_KDA_WS_RECORD_STRIDE_BYTES = _KDA_WS_TOTAL_OFFSET_BYTES + _KDA_WS_SCALE_ELEMENTS * 4
+_KDA_WS_RECORD_STRIDE = _KDA_WS_RECORD_STRIDE_BYTES // 2
+_KDA_WS_RECORD_STRIDE_FLOAT = _KDA_WS_RECORD_STRIDE_BYTES // 4
+_KDA_WS_TOTAL_OFFSET_FLOAT = _KDA_WS_TOTAL_OFFSET_BYTES // 4
 
-# The chunk-major ABI the kernels reconstruct from ChunkKdaWorkspace.
-assert _KDA_WS_RECORD_STRIDE == 6784, _KDA_WS_RECORD_STRIDE
+assert _KDA_WS_RECORD_STRIDE == 6912, _KDA_WS_RECORD_STRIDE
 assert _KDA_WS_TOTAL_OFFSET == 6656, _KDA_WS_TOTAL_OFFSET
+assert _KDA_WS_RECORD_STRIDE_FLOAT == 3456, _KDA_WS_RECORD_STRIDE_FLOAT
+assert _KDA_WS_TOTAL_OFFSET_FLOAT == 3328, _KDA_WS_TOTAL_OFFSET_FLOAT
 
 
 def _allocate_kda_workspace(tile_shape, device, dtype):
@@ -193,10 +190,11 @@ def _allocate_kda_workspace(tile_shape, device, dtype):
         (records, heads, _KDA_WS_CHUNK, _KDA_WS_CHUNK),
         (_KDA_WS_CHUNK, 1),
     )
-    total = view(
-        _KDA_WS_TOTAL_OFFSET,
-        (records, heads, _KDA_WS_HEAD_DIM),
-        (1,),
+    total = torch.as_strided(
+        buffer.view(torch.float32),
+        size=(records, heads, _KDA_WS_HEAD_DIM),
+        stride=(heads * _KDA_WS_RECORD_STRIDE_FLOAT, _KDA_WS_RECORD_STRIDE_FLOAT, 1),
+        storage_offset=_KDA_WS_TOTAL_OFFSET_FLOAT,
     )
 
     # Every field of every record must be 256 B aligned.  Each field offset and
@@ -575,6 +573,7 @@ def chunk_kda(
         has_gate_params=A_log is not None,
         is_varlen=cu_seqlens is not None,
         normalize_qk=bool(use_qk_l2norm_in_kernel),
+        compensated_state_scale=q.shape[1] > 1024 * KDA_PREFILL_CHUNK_SIZE,
     )
     chunks = (q.shape[1] + KDA_PREFILL_CHUNK_SIZE - 1) // KDA_PREFILL_CHUNK_SIZE
     workspace_records = chunks + nseq if cu_seqlens is not None else nseq * chunks

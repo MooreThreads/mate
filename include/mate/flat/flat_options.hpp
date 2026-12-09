@@ -48,6 +48,7 @@ enum class Tag {
   // Rendered only as the divisor of the row arithmetic; the host validates it
   // before rendering (see `mate.jit.kda_ops`).
   CheckpointEveryNTokens,
+  CompensatedStateScale,
 };
 
 }  // namespace mate::flat

@@ -11,15 +11,16 @@
 #include <mute/swizzle_layout.hpp>
 #include <mute/tensor.hpp>
 #include <mutlass/arch/barrier.hpp>
-#include <mutlass/gemm/collective/collective_builder.hpp>
 #include <type_traits>
+#include <utility>
 
+#include "mate/attention/fmha/pipeline_ws.hpp"
 #include "mate/common/layout.hpp"
 #include "mate/common/mma_mp31_sqmma.hpp"
-#include "mate/flat/collective/flat_collective_inverse_nxn.hpp"
 #include "mate/flat/collective/flat_collective_load_tme.hpp"
 #include "mate/flat/collective/flat_collective_mma_tme_sqmma.hpp"
 #include "mate/flat/kda/chunk_kda_components.hpp"
+#include "mate/flat/kda/collective/chunk_kda_mma_policy.hpp"
 #include "mate/flat/kda/kda_permutes.hpp"
 #include "mate/flat/kda/named_barrier.hpp"
 #include "mate/flat/simd_helper.hpp"
@@ -60,10 +61,23 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
   static constexpr bool HasChunkStatesOut = Components::HasChunkStatesOut;
   static constexpr bool IsVarlen          = Components::IsVarlen;
 
-  static constexpr int kChunk     = Components::kChunk;
-  static constexpr int kHeadDim   = Components::kHeadDim;
-  static constexpr int kValueDim  = Components::kValueDim;
-  static constexpr int kValueTile = Components::kRecurrenceValueTile;
+  static constexpr int kChunk    = Components::kChunk;
+  static constexpr int kHeadDim  = Components::kHeadDim;
+  static constexpr int kValueDim = Components::kValueDim;
+  // A CTA owns `kCtaValueTile` value columns of one head and splits them into
+  // `kValueSlices` 64-column slices, each run by its own output + state squad
+  // pair.  The decayed, k_restored and inverse/P/total tiles depend only on the
+  // head, so the pairs of a CTA share one copy of them.
+  static constexpr int kCtaValueTile = Components::kRecurrenceValueTile;
+  static constexpr int kValueTile    = 64;
+  static_assert(kCtaValueTile % kValueTile == 0);
+  static constexpr int kValueSlices = kCtaValueTile / kValueTile;
+  // Dispatch BF16 consumers before decoding work so sibling-role varlen
+  // metadata does not cross the 64-register state loop. FP32 state export
+  // retains additional addresses and keeps the grouped scale implementation.
+  static constexpr bool kDirectConsumerRoles = IsVarlen && !HasChunkStatesOut && !Components::CompensatedStateScale &&
+                                               kValueSlices == 2 && std::is_same_v<StateElement, Element> &&
+                                               std::is_same_v<Element, mutlass::bfloat16_t>;
   // AlignmentA/AlignmentB for every CollectiveBuilder below: the operands
   // are 16-byte aligned.
   static constexpr int kOperandAlignment = 8;
@@ -77,11 +91,8 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
   static_assert(TileM == TileN);
   static_assert(kHeadDim == 128);
 
-  // K2 owns the recurrent traversal.  Every input ring is ONE stage deep and is
-  // driven by explicit named barriers -- the same machinery the MP32 recurrence
-  // uses -- so nothing here builds a mutlass pipeline.  A second TME in flight
-  // only takes smem bandwidth away from the SQMMAs reading the first one; the
-  // producers never stall waiting for a stage to come back either way.
+  // Keep operand storage single-buffered; MP31 pipeline barriers rotate
+  // independently so successive chunks do not reuse the same hardware barrier.
   static constexpr int TmeStages = 1;
   // The warp-specialized MP31 mainloop the collectives are built from asserts
   // `Stages >= 2`, so the collectives keep a two-stage policy they never run: the
@@ -89,52 +100,67 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
   // only takes the instruction, the atom and the operand tile off them.
   using DummyStageCount                  = mutlass::gemm::collective::StageCount<2>;
   static constexpr int NumProducerSquads = 1;
-  // NumStateSquads is how many warp squads run the state MMA.  With a single
-  // (M=64, N=128) atom the whole headDim fits one 4-warp squad.
-  static constexpr int NumStateSquads     = 1;
-  static constexpr int NumOutputSquads    = 1;
+  // One state and one output squad per value slice.  With a single (M=64,
+  // N=128) atom a slice's whole headDim fits one 4-warp state squad.
+  static constexpr int NumStateSquads     = kValueSlices;
+  static constexpr int NumOutputSquads    = kValueSlices;
   static constexpr int NumProducerThreads = NumProducerSquads * mutlass::NumThreadsPerWarpSquad;
   static constexpr int NumStateThreads    = NumStateSquads * mutlass::NumThreadsPerWarpSquad;
   static constexpr int NumOutputThreads   = NumOutputSquads * mutlass::NumThreadsPerWarpSquad;
   static constexpr int NumProducerWarps   = NumProducerSquads * mutlass::NumWarpsPerWarpSquad;
   static constexpr int NumStateWarps      = NumStateSquads * mutlass::NumWarpsPerWarpSquad;
-  // The value axis is covered by the grid (kValueDim / kValueTile
+  // The value axis is covered by the grid (kValueDim / kCtaValueTile
   // tiles), not by a CTA cluster, so only divisibility is required here.
-  static_assert(kValueDim % kValueTile == 0);
+  static_assert(kValueDim % kCtaValueTile == 0);
   static constexpr int NumOutputWarps = NumOutputSquads * mutlass::NumWarpsPerWarpSquad;
+  // MP31 allocates registers per 128-thread warp squad, so the occupancy of a
+  // CTA is set by its squad count: three squads for one slice (384 threads),
+  // five for a whole head's two (640 threads).  See chunk_kda_mp31_policy.hpp.
+  static_assert(mutlass::NumThreadsPerWarpSquad == 128);
+
+  // The kernel's fixed slots name one output and one state squad, so this
+  // collective owns its role dispatch: every squad below ServiceSquad runs
+  // ConsumerSquad, which picks the slice and role from its squad index, and
+  // the service (producer) squad's warps keep the per-warp slots.
+  static constexpr bool kOwnsRoleDispatch = true;
   struct WarpSpecRole {
-    static constexpr int Producer      = 0;
-    static constexpr int Output        = 1;
-    static constexpr int State         = 2;
-    static constexpr int ProducerSquad = Producer;
-    static constexpr int OutputSquad   = Output;
-    static constexpr int StateSquad    = State;
-    static constexpr int DecayedWarp   = 0;
-    static constexpr int RestoredWarp  = 1;
-    static constexpr int InverseWarp   = 2;
-    static constexpr int ScaleWarp     = 3;
+    // Consumer squad 2 * slice is the slice's output squad, 2 * slice + 1 its
+    // state squad.
+    static constexpr int ServiceSquad = NumStateSquads + NumOutputSquads;
+    static constexpr int DecayedWarp  = ServiceSquad * mutlass::NumWarpsPerWarpSquad + 0;
+    static constexpr int RestoredWarp = DecayedWarp + 1;
+    static constexpr int InverseWarp  = DecayedWarp + 2;
+    static constexpr int ScaleWarp    = DecayedWarp + 3;
   };
   // The concatenated decayed tile is laid out as
   //   K[0:k/2], Q[0:k/2], K[k/2:k], Q[k/2:k].
   static_assert(mutlass::NumWarpsPerWarpSquad % 2 == 0);
-  // ---- the named-barrier map ------------------------------------------------
-  // The ids are RecurrenceBarriers' (named_barrier.hpp); this arch stages, per
-  // input ring, a full/empty pair, and consumes them as:
-  //   Decayed   decayed workspace -> OUTPUT squad (DS A operand)
-  //   Restored  k_restored        -> STATE squad (UK B operand)
-  //   V         v                 -> OUTPUT squad (residual source)
-  //   InvP      inverse/P/total   -> OUTPUT (inverse, P) + STATE (total)
-  //   BarrierMap::Local     one rendezvous per consumer squad
-  //   BarrierMap::Seeded    producer -> both consumer squads, once per work item
-  //   BarrierMap::Drained   state squad -> producer, once per work item
-  //   BarrierMap::UReady          OUTPUT squad -> STATE squad: U is in smem, run UK
-  //   BarrierMap::StateCommitted  STATE squad  -> OUTPUT squad: the updated state is in smem
-  using BarrierMap = RecurrenceBarriers<TmeStages,
-                                        NumStateSquads + NumOutputSquads,
-                                        /*HasVRing=*/true,
-                                        /*HasStateSnapshot=*/true>;
-  static_assert(BarrierMap::NumBarriers == 15 && BarrierMap::StateSnapshot == 14,
-                "the MP31 recurrence barrier map size moved");
+  static constexpr int BarriersPerStage = 2;
+  using PipelineTme                     = mutlass::Mp31PipelineTmeAsyncWarpSpecialized<TmeStages, BarriersPerStage>;
+  using PipelineAsync                   = mutlass::Mp31PipelineAsyncWarpSpecialized<TmeStages, BarriersPerStage>;
+  using PipelineState                   = typename PipelineAsync::PipelineState;
+
+  // These two handshakes execute only once per CTA. All per-chunk handoffs
+  // below use MUTLASS's independent barrier ring.
+  static constexpr int SeededBarrier  = 0;
+  static constexpr int DrainedBarrier = 1;
+  struct SliceBarrierStorage {
+    uint8_t u[PipelineAsync::NumBarriers];
+    uint8_t state[PipelineAsync::NumBarriers];
+    uint8_t snapshot[PipelineAsync::NumBarriers];
+  };
+  struct BarrierStorage {
+    uint8_t             seeded;
+    uint8_t             drained;
+    uint8_t             decayed[PipelineTme::NumBarriers];
+    uint8_t             restored[PipelineTme::NumBarriers];
+    uint8_t             v[PipelineTme::NumBarriers];
+    uint8_t             invp[PipelineAsync::NumBarriers];
+    SliceBarrierStorage slices[kValueSlices];
+  };
+  static constexpr int NumBarriers = sizeof(BarrierStorage);
+  static_assert(NumBarriers + mutlass::arch::AsyncBarrier::ReservedAsyncBarrierCount <=
+                mutlass::arch::AsyncBarrier::HardwareMaxNumAsyncTransactionBarriers);
   static constexpr int SmemAlignmentBytes = 256;
 
   using TileShapeDS = Shape<Int<2 * kChunk>, Int<kValueTile>, Int<kHeadDim>>;
@@ -151,73 +177,27 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
   // Built the way MP32 builds its collectives: the builder derives the SQMMA
   // instruction and the smem layouts from the tile shape, and the cluster is
   // trivial (one CTA owns one kValueTile-wide value tile).
-  using CollectiveMmaDS =
-      typename mutlass::gemm::collective::CollectiveBuilder<mutlass::arch::Mp31,
-                                                            mutlass::arch::OpClassTensorOp,
-                                                            Element,
-                                                            StrideQK,
-                                                            kOperandAlignment,
-                                                            Element,
-                                                            StrideQK,
-                                                            kOperandAlignment,
-                                                            float,
-                                                            TileShapeDS,
-                                                            Shape<_1, _1, _1>,
-                                                            DummyStageCount,
-                                                            mutlass::gemm::KernelTmeWarpSpecialized>::CollectiveOp;
+  using MmaPolicy = ChunkKdaMmaPolicy<mutlass::arch::Mp31,
+                                      Element,
+                                      kOperandAlignment,
+                                      DummyStageCount,
+                                      mutlass::gemm::KernelTmeWarpSpecialized>;
 
-  using CollectiveMmaKU =
-      typename mutlass::gemm::collective::CollectiveBuilder<mutlass::arch::Mp31,
-                                                            mutlass::arch::OpClassTensorOp,
-                                                            Element,
-                                                            StrideV,
-                                                            kOperandAlignment,
-                                                            Element,
-                                                            StrideV,
-                                                            kOperandAlignment,
-                                                            float,
-                                                            TileShapeKU,
-                                                            Shape<_1, _1, _1>,
-                                                            DummyStageCount,
-                                                            mutlass::gemm::KernelTmeWarpSpecialized>::CollectiveOp;
-  using CollectiveMmaQS =
-      typename mutlass::gemm::collective::CollectiveBuilder<mutlass::arch::Mp31,
-                                                            mutlass::arch::OpClassTensorOp,
-                                                            Element,
-                                                            StrideQK,
-                                                            kOperandAlignment,
-                                                            Element,
-                                                            StrideV,
-                                                            kOperandAlignment,
-                                                            float,
-                                                            TileShapeQS,
-                                                            Shape<_1, _1, _1>,
-                                                            DummyStageCount,
-                                                            mutlass::gemm::KernelTmeWarpSpecialized>::CollectiveOp;
-  using CollectiveMmaPU =
-      typename mutlass::gemm::collective::CollectiveBuilder<mutlass::arch::Mp31,
-                                                            mutlass::arch::OpClassTensorOp,
-                                                            Element,
-                                                            StrideQK,
-                                                            kOperandAlignment,
-                                                            Element,
-                                                            StrideV,
-                                                            kOperandAlignment,
-                                                            float,
-                                                            TileShapePU,
-                                                            Shape<_1, _1, _1>,
-                                                            DummyStageCount,
-                                                            mutlass::gemm::KernelTmeWarpSpecialized>::CollectiveOp;
+  using CollectiveMmaDS = typename MmaPolicy::template Collective<TileShapeDS, StrideQK, StrideQK>;
+
+  using CollectiveMmaKU = typename MmaPolicy::template Collective<TileShapeKU, StrideV, StrideV>;
+  using CollectiveMmaQS = typename MmaPolicy::template Collective<TileShapeQS, StrideQK, StrideV>;
+  using CollectiveMmaPU = typename MmaPolicy::template Collective<TileShapePU, StrideQK, StrideV>;
 
   using TiledMmaDS = typename CollectiveMmaDS::TiledMma;
   using TiledMmaKU = typename CollectiveMmaKU::TiledMma;
   using TiledMmaQS = typename CollectiveMmaQS::TiledMma;
   using TiledMmaPU = typename CollectiveMmaPU::TiledMma;
   static_assert(DummyStageCount::value == CollectiveMmaDS::DispatchPolicy::Stages);
-  static_assert(decltype(size(TiledMmaDS{}))::value == NumOutputThreads);
-  static_assert(decltype(size(TiledMmaKU{}))::value == NumStateThreads);
-  static_assert(decltype(size(TiledMmaQS{}))::value == NumOutputThreads);
-  static_assert(decltype(size(TiledMmaPU{}))::value == NumOutputThreads);
+  static_assert(decltype(size(TiledMmaDS{}))::value == mutlass::NumThreadsPerWarpSquad);
+  static_assert(decltype(size(TiledMmaKU{}))::value == mutlass::NumThreadsPerWarpSquad);
+  static_assert(decltype(size(TiledMmaQS{}))::value == mutlass::NumThreadsPerWarpSquad);
+  static_assert(decltype(size(TiledMmaPU{}))::value == mutlass::NumThreadsPerWarpSquad);
 
   using SmemLayoutDecayed =
       decltype(mate::unstage_smem_layout(typename CollectiveMmaDS::SmemLayoutA{}, Int<TmeStages>{}));
@@ -226,19 +206,7 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
   // must NOT follow the UK swap.  Pin it to the pre-swap UK collective's B
   // layout (probe-verified byte-identical to the old SmemLayoutV).
   using CollectiveMmaUK =
-      typename mutlass::gemm::collective::CollectiveBuilder<mutlass::arch::Mp31,
-                                                            mutlass::arch::OpClassTensorOp,
-                                                            Element,
-                                                            StrideV,
-                                                            kOperandAlignment,
-                                                            Element,
-                                                            StrideV,
-                                                            kOperandAlignment,
-                                                            float,
-                                                            Shape<Int<kHeadDim>, Int<kValueTile>, Int<kChunk>>,
-                                                            Shape<_1, _1, _1>,
-                                                            DummyStageCount,
-                                                            mutlass::gemm::KernelTmeWarpSpecialized>::CollectiveOp;
+      typename MmaPolicy::template Collective<Shape<Int<kHeadDim>, Int<kValueTile>, Int<kChunk>>, StrideV, StrideV>;
   using SmemLayoutKRestored =
       decltype(mate::unstage_smem_layout(typename CollectiveMmaKU::SmemLayoutB{}, Int<TmeStages>{}));
   using SmemLayoutKRestoredTile = decltype(take<0, 2>(SmemLayoutKRestored{}));
@@ -249,8 +217,8 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
   using SmemLayoutU = decltype(mate::unstage_smem_layout(typename CollectiveMmaPU::SmemLayoutB{}, Int<TmeStages>{}));
   using SmemLayoutV = decltype(mate::unstage_smem_layout(typename CollectiveMmaUK::SmemLayoutB{}, Int<TmeStages>{}));
   // The recurrent state is one live snapshot, not a double-buffered TME
-  // operand.  BarrierMap::StateCommitted also orders reuse of the U stage: the state
-  // squad publishes the next state only after completing the prior U update.
+  // operand. Its pipeline protects each publication through the output
+  // squad's DS read; the U pipeline separately protects both SQMMA readers.
   using SmemLayoutState = decltype(take<0, 2>(typename CollectiveMmaDS::SmemLayoutB{}));
   using SmemLayoutInverseA =
       decltype(mate::unstage_smem_layout(typename CollectiveMmaPU::SmemLayoutA{}, Int<TmeStages>{}));
@@ -329,20 +297,20 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
   // per-chunk strided gmem reads in scale_state.  inverse/P land in the SQMMA
   // operand layout with plain cooperative loads (a swizzled tile is not a
   // row-major copy target); only the flat total row is a robust LDGSTS copy.
-  // The total row is kHeadDim Elements and the producer warp is 32 lanes, so a
-  // 64-bit atom (4 Elements) covers it in exactly one pass: 32 * 4 == kHeadDim.
-  static constexpr int kTotalVectorBits = 64;
-  static constexpr int kTotalFragment   = kTotalVectorBits / sizeof_bits_v<Element>;
+  // The total row is kHeadDim FP32 values and the producer warp is 32 lanes, so
+  // a 128-bit atom (4 floats) covers it in exactly one pass: 32 * 4 * 4 B = 512 B.
+  static constexpr int kTotalVectorBits = 128;
+  static constexpr int kTotalFragment   = kTotalVectorBits / sizeof_bits_v<float>;
   static_assert(kHeadDim % kTotalFragment == 0);
   // See mate/attention/fmha/load_primitive_builder.hpp
   // (Mp31FmhaLsuLoadKeyBuilder): the atom width follows from the element width
   // and the per-lane vector width, and the tiled copy's alignment argument is
   // that same per-lane element count.
-  using GmemCopyAtomTotal = mute::MP31_ROBUST_LDGSTS<mute::uint_bit_t<sizeof_bits_v<Element> * kTotalFragment>>;
+  using GmemCopyAtomTotal = mute::MP31_ROBUST_LDGSTS<mute::uint_bit_t<sizeof_bits_v<float> * kTotalFragment>>;
   using StrideTotalTile   = Stride<Int<kHeadDim>, _1>;
   using GmemTiledCopyTotal =
       decltype(mutlass::gemm::collective::detail::make_simt_tiled_copy<mutlass::NumThreadsPerWarp,
-                                                                       Element,
+                                                                       float,
                                                                        kTotalFragment,
                                                                        StrideTotalTile,
                                                                        1,
@@ -366,49 +334,24 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
                                                                                              kChunk,
                                                                                              GmemCopyAtomInvP>());
 
-  // The four input rings are explicit named-barrier pairs, not pipelines, so
-  // there is no PipelineQ/K/G/V, no PipelineState and no mutlass::Mp31Pipeline*.
-  //
-  // V keeps the proven partition_SD/step pair from CollectiveLoadTme.  That helper
-  // asks its state for the stage it is about to fill -- both to select the smem
-  // stage and to derive the barrier id -- so the state is seeded from VRing each
-  // chunk rather than counting on its own, and the one hook below serves it.
-  struct VRingState {
-    int                stage = 0;
-    MUTLASS_DEVICE int index() const {
-      return stage;
-    }
-    MUTLASS_DEVICE VRingState& operator++() {
-      if (++stage == TmeStages) {
-        stage = 0;
-      }
-      return *this;
-    }
-  };
-  struct VRingHooks {
-    using PipelineState = VRingState;
-    MUTLASS_DEVICE uint32_t producer_get_barrier_id(VRingState const& state) const {
-      return named_barrier_id(BarrierMap::VReady + state.index());
-    }
-  };
   using LoadV = collective::
-      CollectiveLoadTme<collective::LoadKind::kV, VRingHooks, Element, SmemLayoutV, TME_V, SmemAlignmentBytes>;
+      CollectiveLoadTme<collective::LoadKind::kV, PipelineTme, Element, SmemLayoutV, TME_V, SmemAlignmentBytes>;
 
   template <class StorageElement, class SmemLayout>
   using SmemArray = array_aligned<StorageElement, cosize_v<SmemLayout>, SmemAlignmentBytes>;
 
   struct SharedStorage {
-    SmemArray<Element, SmemLayoutDecayed>   smem_decayed;
-    typename LoadV::SharedStorage           smem_v_raw;
+    SmemArray<Element, SmemLayoutDecayed> smem_decayed;
+    // One V, U and state tile per value slice.
+    typename LoadV::SharedStorage           smem_v_raw[kValueSlices];
     SmemArray<Element, SmemLayoutKRestored> smem_k_restored;
     // U is already a builder-staged GEMM operand (the stage is part of
     // CollectiveMmaKU::SmemLayoutB); keep one allocation and select the live
     // stage in the tensor view.
-    SmemArray<Element, SmemLayoutU>        smem_u;
-    SmemArray<Element, SmemLayoutInverseA> smem_inverse;
-    SmemArray<Element, SmemLayoutP>        smem_p;
-    SmemArray<Element, SmemLayoutState>    smem_state;
-    SmemArray<Element, SmemLayoutTotal>    smem_total;
+    SmemArray<Element, SmemLayoutU>     smem_u[kValueSlices];
+    SmemArray<Element, SmemLayoutP>     smem_p;
+    SmemArray<Element, SmemLayoutState> smem_state[kValueSlices];
+    SmemArray<float, SmemLayoutTotal>   smem_total;
   };
 
   static constexpr int     SharedStorageSize  = sizeof(SharedStorage);
@@ -452,10 +395,8 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
     StrideO                stride_out;
     TMEWorkspaceDecayed    tme_workspace_decayed;
     TMEWorkspaceKRestored  tme_workspace_k_restored;
-    Element const*         ptr_workspace_inverse;
     Element const*         ptr_workspace_p;
-    Element const*         ptr_workspace_total;
-    mute::RobustDescriptor desc_inverse;
+    float const*           ptr_workspace_total;
     mute::RobustDescriptor desc_p;
     mute::RobustDescriptor desc_total;
     TME_V                  tme_v;
@@ -466,72 +407,71 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
   static_assert(offsetof(Params, ptr_v) == (HasChunkStatesOut ? sizeof(ChunkStatesPtrStorage) : 0),
                 "feature-gated MP31 Params prefix moved");
 
-  // Only the lane that issued a TME store can wait on it, so the chunk_states
-  // publish retires its store behind a state-squad-only rendezvous.  The id is
-  // reserved unconditionally (see BarrierMap::StateSnapshot) so the feature-off build keeps
-  // the same barrier map.
-  static constexpr uint32_t kStateSnapshotBarrier = uint32_t(BarrierMap::StateSnapshot);
+  struct SlicePipeline {
+    static constexpr int SquadWarps = mutlass::NumWarpsPerWarpSquad;
+    // U is read by both squads. State is also read by its owning squad only
+    // when publishing checkpoints. Snapshot synchronization stays state-local.
+    PipelineAsync u;
+    PipelineAsync state;
+    PipelineAsync snapshot;
 
-  // The four staged input rings.  Each is a full/empty barrier pair whose ids are
-  // BarrierMap's and whose stage, phase and consumer/producer halves are
-  // NamedBarrierRing's (named_barrier.hpp).
-  //
-  // NOTE: the delivered configuration is `TmeStages == 1`.  The map, the smem
-  // staging and the init loop all follow `TmeStages`, and a two-stage build has
-  // been run, but only the one-stage build has a correctness result behind it.
-  using DecayedRing  = NamedBarrierRing<TmeStages, BarrierMap::DecayedReady, BarrierMap::DecayedFree>;
-  using RestoredRing = NamedBarrierRing<TmeStages, BarrierMap::RestoredReady, BarrierMap::RestoredFree>;
-  using VRing        = NamedBarrierRing<TmeStages, BarrierMap::VReady, BarrierMap::VFree>;
-  using InvPRing     = NamedBarrierRing<TmeStages, BarrierMap::InvPReady, BarrierMap::InvPFree>;
+    MUTLASS_DEVICE explicit SlicePipeline(int slice)
+        : u({SquadWarps, 2 * SquadWarps},
+            offsetof(BarrierStorage, slices) + slice * sizeof(SliceBarrierStorage) + offsetof(SliceBarrierStorage, u)),
+          state({SquadWarps, (HasChunkStatesOut ? 2 : 1) * SquadWarps},
+                offsetof(BarrierStorage, slices) + slice * sizeof(SliceBarrierStorage) +
+                    offsetof(SliceBarrierStorage, state)),
+          snapshot({SquadWarps, SquadWarps},
+                   offsetof(BarrierStorage, slices) + slice * sizeof(SliceBarrierStorage) +
+                       offsetof(SliceBarrierStorage, snapshot)) {
+    }
+  };
+
+  struct Pipeline {
+    PipelineTme   decayed, restored, v;
+    PipelineAsync invp;
+    SlicePipeline slices[kValueSlices];
+
+    template <size_t... Slice>
+    MUTLASS_DEVICE explicit Pipeline(std::index_sequence<Slice...>)
+        : decayed({uint32_t(2 * KTileBytes), NumOutputWarps, 1}, offsetof(BarrierStorage, decayed)),
+          restored({uint32_t(KRestoredTileBytes), NumStateWarps, 1}, offsetof(BarrierStorage, restored)),
+          v({uint32_t(kValueSlices * VTileBytes), NumOutputWarps, 1}, offsetof(BarrierStorage, v)),
+          invp({1, NumOutputWarps + NumStateWarps}, offsetof(BarrierStorage, invp)),
+          slices{SlicePipeline(int(Slice))...} {
+    }
+
+    MUTLASS_DEVICE Pipeline() : Pipeline(std::make_index_sequence<kValueSlices>{}) {
+    }
+  };
+
+  static MUTLASS_DEVICE void commit_warp(PipelineAsync& pipeline, PipelineState state) {
+    __syncwarp();
+    if (mutlass::canonical_lane_idx() == 0) {
+      pipeline.producer_commit(state);
+    }
+  }
+
+  template <class Pipe>
+  static MUTLASS_DEVICE void release_warp(Pipe& pipeline, typename Pipe::PipelineState state) {
+    __syncwarp();
+    if (mutlass::canonical_lane_idx() == 0) {
+      pipeline.consumer_release(state);
+    }
+  }
 
   static MUTLASS_DEVICE constexpr int k_state_row(int physical_row) {
     return (physical_row / kChunk) * (kChunk / 2) + (physical_row % kChunk);
   }
 
-  // The named-barrier map, initialized once by thread 0.  A ring's `full`
-  // barrier takes exactly one arrival -- the TME producers arm theirs with
-  // arrive_and_expect_tx and the LDGSTS producer arrives after ldgsts_wait -- and
-  // its `empty` mate takes one arrival per consuming warp, so a ring read by both
-  // consumer squads counts both squads' warps.
-  static MUTLASS_DEVICE void init_stage_barriers(int tid) {
-    if (tid != 0) {
-      return;
-    }
-    MUTLASS_PRAGMA_UNROLL
-    for (int s = 0; s < TmeStages; ++s) {
-      named_barrier_init(BarrierMap::DecayedReady + s, 1);
-      named_barrier_init(BarrierMap::DecayedFree + s, NumOutputWarps);
-      named_barrier_init(BarrierMap::RestoredReady + s, 1);
-      named_barrier_init(BarrierMap::RestoredFree + s, NumStateWarps);
-      named_barrier_init(BarrierMap::VReady + s, 1);
-      named_barrier_init(BarrierMap::VFree + s, NumOutputWarps);
-      // inverse/P and the chunk total ride one ring: the OUTPUT squad retires
-      // inverse and P, the STATE squad retires the total.
-      named_barrier_init(BarrierMap::InvPReady + s, 1);
-      named_barrier_init(BarrierMap::InvPFree + s, NumOutputWarps + NumStateWarps);
-    }
-    // One rendezvous per consumer squad: BarrierMap::Local + 0 is the state squad's, the
-    // output squad's is the next slot.
-    for (int s = 0; s < NumStateSquads + NumOutputSquads; ++s) {
-      named_barrier_init(BarrierMap::Local + s, mutlass::NumWarpsPerWarpSquad);
-    }
-    // The four producer warps seed the whole state tile between them, so four
-    // arrivals publish it; both consumer squads wait on it.
-    named_barrier_init(BarrierMap::Seeded, NumProducerWarps);
-    // The STATE squad's four warps publish the item's last state once; the four
-    // producer warps wait on it before exporting their rows.
-    named_barrier_init(BarrierMap::Drained, NumStateWarps);
-    // The two per-chunk cross-squad handshakes, each arrived once per warp of the
-    // squad that publishes it.
-    named_barrier_init(BarrierMap::UReady, NumOutputWarps);
-    named_barrier_init(BarrierMap::StateCommitted, NumStateWarps);
-    // State-squad-only; the count is the number of participating warps.
-    named_barrier_init(kStateSnapshotBarrier, NumStateWarps);
-  }
-
   static MUTLASS_DEVICE void init_barriers(int tid) {
-    mutlass::arch::allocate_async_barriers(BarrierMap::NumBarriers);
-    init_stage_barriers(tid);
+    mutlass::arch::allocate_async_barriers(NumBarriers);
+    if (tid == 0) {
+      named_barrier_init(SeededBarrier, NumProducerWarps);
+      named_barrier_init(DrainedBarrier, NumStateWarps);
+    }
+    // Pipeline construction initializes every per-chunk barrier before the
+    // kernel's CTA-wide initialization rendezvous.
   }
 
   static MUTLASS_DEVICE void init_shared_storage(SharedStorage&, int) {
@@ -557,7 +497,6 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
 
     auto workspace_decayed = Workspace::make_decayed_tensor(args.workspace.decayed, outer);
     auto workspace_kr      = Workspace::make_k_restored_tensor(args.workspace.k_restored, outer);
-    auto workspace_inverse = Workspace::make_matrix_tensor(args.workspace.inverse, outer);
     auto workspace_p       = Workspace::make_matrix_tensor(args.workspace.p, outer);
     auto workspace_total   = Workspace::make_total_tensor(args.workspace.total, outer);
     // The chunk-state pool is [outer, kHeadDim, kHeadDim] with the k axis
@@ -593,13 +532,11 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
         args.stride_out,
         make_tme_copy(MP31_TME_LOAD{}, workspace_decayed, SmemLayoutDecayedTile{}),
         make_tme_copy(MP31_TME_LOAD{}, workspace_kr, SmemLayoutKRestoredTile{}),
-        static_cast<Element const*>(args.workspace.inverse),
         static_cast<Element const*>(args.workspace.p),
         args.workspace.total,
         // The robust-copy descriptors bound-check every access; span the whole
         // chunk-major field with the header layout rather than a field-major
         // `outer * field_size` count.
-        mute::make_robust_desc(args.workspace.inverse, static_cast<size_t>(mute::cosize(workspace_inverse.layout()))),
         mute::make_robust_desc(args.workspace.p, static_cast<size_t>(mute::cosize(workspace_p.layout()))),
         mute::make_robust_desc(args.workspace.total, static_cast<size_t>(mute::cosize(workspace_total.layout()))),
         params_v.tme_load_b,
@@ -611,9 +548,9 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
   // 16 * (lane % 8) .. + 15 -- positions the K1 permute was designed to line up --
   // so this is one 32 B store per row, no shuffles and no scalar stores.
   template <class TensorStateSmem, class TensorState>
-  static MUTLASS_DEVICE void commit_state(TensorStateSmem& sState, TensorState const& rState, int local_tid) {
+  static MUTLASS_DEVICE void commit_state(TensorStateSmem& sState, TensorState const& tCrState, int local_tid) {
     static_assert(kValueTile == 64 && kHeadDim == 128);
-    static_assert(decltype(size(rState))::value == 64);
+    static_assert(decltype(size(tCrState))::value == 64);
 
     TiledMmaKU tiled_mma_ku;
     auto       thr_mma_ku = tiled_mma_ku.get_thread_slice(local_tid);
@@ -622,7 +559,7 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
 
     using FloatVec8   = mutlass::Array<float, 8>;
     using ElementVec8 = mutlass::Array<Element, 8>;
-    auto rStateVec    = recast<FloatVec8 const>(rState);
+    auto tCrStateVec  = recast<FloatVec8 const>(tCrState);
 
     int const lane = local_tid % mutlass::NumThreadsPerWarp;
     int const k0   = 16 * (lane % 8);
@@ -632,7 +569,8 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
       int const row = int(get<0>(tCcState(8 * j)));
       // The address must come from the layout accessor: the 32-column groups are
       // reordered for some rows, so raw pointer arithmetic is wrong.
-      *reinterpret_cast<ElementVec8*>(&sState(make_coord(row, k0 + 8 * (j % 2)))) = pack_from<Element, 8>(rStateVec(j));
+      *reinterpret_cast<ElementVec8*>(&sState(make_coord(row, k0 + 8 * (j % 2)))) =
+          pack_from<Element, 8>(tCrStateVec(j));
     }
   }
 
@@ -656,13 +594,14 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
   //
   // The store must have *read* the tile before any lane overwrites it, but only
   // the issuing lane can wait on it, so both call sites pair the wait with the
-  // state-squad rendezvous `kStateSnapshotBarrier` (see kda_recurrence_state).
+  // state-squad snapshot pipeline (see kda_recurrence_state).
   template <class ProblemSize, class WorkDesc>
   static MUTLASS_DEVICE void store_chunk_states_for_chunk(Params const&      params,
                                                           ProblemSize const& problem_size,
                                                           WorkDesc const&    work_desc,
                                                           SharedStorage&     shared_storage,
                                                           int                chunk_idx,
+                                                          int                slice,
                                                           int                local_tid) {
     if constexpr (HasChunkStatesOut) {
       // One lane, one store: four warps would write the same 16 KB four times.
@@ -693,89 +632,108 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
       // Same extent the host built the descriptor with (== Params' pool rows).
       int32_t const pool_rows = params.checkpoint_pool_rows * problem_size.H;
 
-      auto sState = make_tensor(make_smem_ptr(shared_storage.smem_state.data()), SmemLayoutStateBlocked{});
+      auto sState = make_tensor(make_smem_ptr(shared_storage.smem_state[slice].data()), SmemLayoutStateBlocked{});
       auto gcoord = params.tme_chunk_states.get_tme_tensor(make_shape(Int<8>{}, Int<16>{}, Int<128>{}, pool_rows));
       // The half index must ride the *coordinate tensor*: slicing it out of the
       // partitioned destination does not reach the instruction (device-verified
       // on S5000: value_start = 64 then silently writes the a = 0 half).
-      auto gc = domain_offset(make_coord(_0{}, int32_t(work_desc.value_start / 8), _0{}, int32_t(pool_row)), gcoord);
-      auto cta_tme = params.tme_chunk_states.get_slice(_0{});
-      auto tS      = group_modes<0, 3>(cta_tme.partition_S(sState));
-      auto tG      = group_modes<0, 3>(cta_tme.partition_D(gc));
-      copy(params.tme_chunk_states, tS, tG(_, _0{}, _0{}));
+      int const value_start = work_desc.value_start + slice * kValueTile;
+      auto      gc         = domain_offset(make_coord(_0{}, int32_t(value_start / 8), _0{}, int32_t(pool_row)), gcoord);
+      auto      cta_tme    = params.tme_chunk_states.get_slice(_0{});
+      auto      bSG_sState = group_modes<0, 3>(cta_tme.partition_S(sState));
+      auto      bSG_gState = group_modes<0, 3>(cta_tme.partition_D(gc));
+      copy(params.tme_chunk_states, bSG_sState, bSG_gState(_, _0{}, _0{}));
       tme_store_arrive();
     }
   }
 
-  // Re-apply the chunk total from the smem staging the inverse/P warp filled with
-  // LDGSTS.  K1 writes the total row in headDim order, and the K1 permute makes a
-  // lane's sixteen register columns the sixteen consecutive headDim values
-  // 16 * (lane % 8) .. + 15, so the lane's factor is sixteen consecutive floats:
-  // four vector loads, reused by the four rows it holds.
-  template <class TensorState>
-  static MUTLASS_DEVICE void scale_state(TensorState& rState, Element const* total_smem, int local_tid) {
-    using FloatVec4     = mutlass::Array<float, 4>;
-    using ElementVec16  = mutlass::Array<Element, 16>;
-    auto      rStateVec = recast<FloatVec4>(rState);
-    int const r         = local_tid % mutlass::NumThreadsPerWarp % 8;
-    // This lane's sixteen consecutive headDim columns: one Element vector load,
-    // widened once and reused by the four rows the lane holds.  The workspace
-    // total is an Element row, so the widening happens here.
-    auto total_f32 = mutlass::NumericArrayConverter<float, Element, 16>{}(
-        *reinterpret_cast<ElementVec16 const*>(total_smem + 16 * r));
-    auto const* total_v4 = reinterpret_cast<float4 const*>(&total_f32);
-
-    // The lane's sixteen registers are row-major: group 4 * row + c is row
-    // `row` and headDim columns 16 * (lane % 8) + 4 * c .. + 3, and the four rows
-    // share the same four column groups.
+  // Scale one four-column group across all four rows before loading another
+  // group. The state stays in its canonical 64-register SQMMA fragment.
+  template <int ColumnGroup, class TensorState>
+  static MUTLASS_DEVICE void scale_state_columns(TensorState& tCrState, float const* total_smem, int local_tid) {
+    using FloatVec4       = mutlass::Array<float, 4>;
+    auto      tCrStateVec = recast<FloatVec4>(tCrState);
+    int const r           = local_tid % mutlass::NumThreadsPerWarp % 8;
+    float4    total       = *reinterpret_cast<float4 const*>(total_smem + 16 * r + 4 * ColumnGroup);
     MUTLASS_PRAGMA_UNROLL
     for (int row = 0; row < 4; ++row) {
-      MUTLASS_PRAGMA_UNROLL
-      for (int c = 0; c < 4; ++c) {
-        auto& values = reinterpret_cast<float4&>(rStateVec(4 * row + c));
-        values       = simd::vmul(values, total_v4[c]);
-      }
+      auto& values = reinterpret_cast<float4&>(tCrStateVec(4 * row + ColumnGroup));
+      values.x     = Components::apply_total(total.x, values.x);
+      values.y     = Components::apply_total(total.y, values.y);
+      values.z     = Components::apply_total(total.z, values.z);
+      values.w     = Components::apply_total(total.w, values.w);
     }
   }
 
-  static MUTLASS_DEVICE void inverse_residual(SharedStorage& shared_storage,
-                                              int            stage,
-                                              int            inverse_stage,
-                                              int            local_tid) {
-    auto sInverse =
-        make_tensor(make_smem_ptr(shared_storage.smem_inverse.data()), SmemLayoutInverseA{})(_, _, inverse_stage);
-    auto sU   = make_tensor(make_smem_ptr(shared_storage.smem_u.data()), SmemLayoutU{})(_, _, stage);
-    auto sUMn = make_tensor(sU.data(), mate::select_layout<1, 0>(sU.layout()));
+  template <class TensorState>
+  static MUTLASS_DEVICE void scale_state(TensorState& tCrState, float const* total_smem, int local_tid) {
+    // Direct consumer dispatch and ordinary one-slice checkpoints with
+    // activation-typed state fit the fully unrolled vector scale. Other entries
+    // bound total/compensation live ranges with two or four column groups.
+    if constexpr (kDirectConsumerRoles || (!Components::CompensatedStateScale && HasChunkStatesOut &&
+                                           kValueSlices == 1 && std::is_same_v<StateElement, Element>)) {
+      using FloatVec4       = mutlass::Array<float, 4>;
+      using FloatVec16      = mutlass::Array<float, 16>;
+      auto      tCrStateVec = recast<FloatVec4>(tCrState);
+      int const r           = local_tid % mutlass::NumThreadsPerWarp % 8;
+      // This lane's sixteen consecutive headDim columns are already FP32 and are
+      // reused by the four rows it holds.
+      auto        total_f32 = *reinterpret_cast<FloatVec16 const*>(total_smem + 16 * r);
+      auto const* total_v4  = reinterpret_cast<float4 const*>(&total_f32);
 
-    TiledMmaPU tiled_mma_pu;
-    auto       thr_mma_pu = tiled_mma_pu.get_thread_slice(local_tid);
-    auto       acc_u      = partition_fragment_C(tiled_mma_pu, make_shape(Int<kChunk>{}, Int<kValueTile>{}));
-    clear(acc_u);
-    auto tSsInverse = thr_mma_pu.partition_A(sInverse);
-    auto tSsU       = thr_mma_pu.partition_B(sU);
-    auto tSrInverse = thr_mma_pu.make_fragment_A(tSsInverse);
-    auto tSrU       = thr_mma_pu.make_fragment_B(tSsU);
-    gemm(tiled_mma_pu, acc_u, tSrInverse, tSrU, acc_u);
-    mate::warpsquad_commit_batch();
-    mate::warpsquad_wait();
-
-    R2STiledCopy tiled_copy_r2s;
-    auto         thr_copy_r2s = tiled_copy_r2s.get_thread_slice(local_tid);
-    Tensor       tUsU         = thr_copy_r2s.partition_D(as_position_independent_swizzle_tensor(sUMn));
-    Tensor       accum_cvt    = make_fragment_like<Element>(acc_u);
-    Tensor       tUrU         = thr_copy_r2s.retile_S(accum_cvt);
-    Tensor       tCvt_frg     = recast<mutlass::Array<Element, R2SFragmentSize>>(accum_cvt);
-    Tensor       tAcc_frg     = recast<mutlass::Array<float, R2SFragmentSize>>(acc_u);
-
-    MUTE_UNROLL
-    for (int i = 0; i < size(tCvt_frg); ++i) {
-      tCvt_frg(i) = pack_from<Element, R2SFragmentSize>(tAcc_frg(i));
+      // The lane's sixteen registers are row-major: group 4 * row + c is row
+      // `row` and headDim columns 16 * (lane % 8) + 4 * c .. + 3, and the four rows
+      // share the same four column groups.
+      MUTLASS_PRAGMA_UNROLL
+      for (int row = 0; row < 4; ++row) {
+        MUTLASS_PRAGMA_UNROLL
+        for (int c = 0; c < 4; ++c) {
+          auto& values = reinterpret_cast<float4&>(tCrStateVec(4 * row + c));
+          values.x     = Components::apply_total(total_v4[c].x, values.x);
+          values.y     = Components::apply_total(total_v4[c].y, values.y);
+          values.z     = Components::apply_total(total_v4[c].z, values.z);
+          values.w     = Components::apply_total(total_v4[c].w, values.w);
+        }
+      }
+    } else if constexpr ((Components::CompensatedStateScale && kValueSlices == 1) ||
+                         (!Components::CompensatedStateScale && !HasChunkStatesOut &&
+                          (!IsVarlen || kValueSlices == 1))) {
+      MUTLASS_PRAGMA_NO_UNROLL
+      for (int pair = 0; pair < 2; ++pair) {
+        switch (pair) {
+          case 0:
+            scale_state_columns<0>(tCrState, total_smem, local_tid);
+            scale_state_columns<1>(tCrState, total_smem, local_tid);
+            break;
+          case 1:
+            scale_state_columns<2>(tCrState, total_smem, local_tid);
+            scale_state_columns<3>(tCrState, total_smem, local_tid);
+            break;
+        }
+      }
+    } else {
+      // Keep the groups in separate control-flow blocks. Fully unrolling this
+      // loop lets the compiler retain all 16 totals and their 16 compensation
+      // predicates beside the 64 state registers, spilling addresses and cursors.
+      // Static group calls keep fragment indexing constant without a local array.
+      MUTLASS_PRAGMA_NO_UNROLL
+      for (int group = 0; group < 4; ++group) {
+        switch (group) {
+          case 0:
+            scale_state_columns<0>(tCrState, total_smem, local_tid);
+            break;
+          case 1:
+            scale_state_columns<1>(tCrState, total_smem, local_tid);
+            break;
+          case 2:
+            scale_state_columns<2>(tCrState, total_smem, local_tid);
+            break;
+          case 3:
+            scale_state_columns<3>(tCrState, total_smem, local_tid);
+            break;
+        }
+      }
     }
-    copy(tiled_copy_r2s, tUrU, tUsU);
-    // U is published through BarrierMap::UReady; the state squad's UK gemm waits on it.  The
-    // arrive is per warp, so the barrier also tells this squad that all four of
-    // its warps have finished writing U.
-    arrive_warp(BarrierMap::UReady);
   }
 
   // The state tile's home is smem and the producer squad owns its gmem traffic.
@@ -797,26 +755,29 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
                                         ProblemSize const& problem_size,
                                         WorkDesc const&    work_desc,
                                         int                local_tid) {
-    auto                sState = make_tensor(make_smem_ptr(shared_storage.smem_state.data()), SmemLayoutState{});
-    StateElement const* g      = nullptr;
-    if constexpr (HasStateIn) {
-      int32_t state_idx    = params.ptr_state_indices[work_desc.seq_idx];
-      int64_t state_offset = (int64_t(state_idx) * problem_size.H + work_desc.head_idx) * kHeadDim * kHeadDim +
-                             int64_t(work_desc.value_start) * kHeadDim;
-      g = static_cast<StateElement const*>(params.ptr_initial_state) + state_offset;
-    }
-    // The permute is already baked into the operand layout, so the seed is a
-    // plain copy in natural headDim order, eight values (16 B) at a time; only
-    // the smem swizzle is left to the tile's layout accessor.
-    using StateVec   = mutlass::Array<StateElement, kStateVec>;
-    using ElementVec = mutlass::Array<Element, kStateVec>;
-    for (int i = 0; i < kStateVecsPerThread; ++i) {
-      int const vec_idx = local_tid + i * NumProducerThreads;
-      int const v       = vec_idx / (kHeadDim / kStateVec);
-      int const h0      = (vec_idx % (kHeadDim / kStateVec)) * kStateVec;
-      StateVec  packed  = HasStateIn ? *reinterpret_cast<StateVec const*>(g + v * kHeadDim + h0) : StateVec{};
-      *reinterpret_cast<ElementVec*>(&sState(make_coord(int(TileRowFromInternal{}(v)), h0))) =
-          pack_from<Element, kStateVec>(packed);
+    MUTLASS_PRAGMA_NO_UNROLL
+    for (int slice = 0; slice < kValueSlices; ++slice) {
+      auto sState           = make_tensor(make_smem_ptr(shared_storage.smem_state[slice].data()), SmemLayoutState{});
+      StateElement const* g = nullptr;
+      if constexpr (HasStateIn) {
+        int32_t state_idx    = params.ptr_state_indices[work_desc.seq_idx];
+        int64_t state_offset = (int64_t(state_idx) * problem_size.H + work_desc.head_idx) * kHeadDim * kHeadDim +
+                               int64_t(work_desc.value_start + slice * kValueTile) * kHeadDim;
+        g = static_cast<StateElement const*>(params.ptr_initial_state) + state_offset;
+      }
+      // The permute is already baked into the operand layout, so the seed is a
+      // plain copy in natural headDim order, eight values (16 B) at a time; only
+      // the smem swizzle is left to the tile's layout accessor.
+      using StateVec   = mutlass::Array<StateElement, kStateVec>;
+      using ElementVec = mutlass::Array<Element, kStateVec>;
+      for (int i = 0; i < kStateVecsPerThread; ++i) {
+        int const vec_idx = local_tid + i * NumProducerThreads;
+        int const v       = vec_idx / (kHeadDim / kStateVec);
+        int const h0      = (vec_idx % (kHeadDim / kStateVec)) * kStateVec;
+        StateVec  packed  = HasStateIn ? *reinterpret_cast<StateVec const*>(g + v * kHeadDim + h0) : StateVec{};
+        *reinterpret_cast<ElementVec*>(&sState(make_coord(int(TileRowFromInternal{}(v)), h0))) =
+            pack_from<Element, kStateVec>(packed);
+      }
     }
   }
 
@@ -827,20 +788,23 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
                                          WorkDesc const&    work_desc,
                                          int                local_tid) {
     if constexpr (HasStateOut) {
-      auto    sState       = make_tensor(make_smem_ptr(shared_storage.smem_state.data()), SmemLayoutState{});
-      int32_t state_idx    = params.ptr_state_indices[work_desc.seq_idx];
-      int64_t state_offset = (int64_t(state_idx) * problem_size.H + work_desc.head_idx) * kHeadDim * kHeadDim +
-                             int64_t(work_desc.value_start) * kHeadDim;
-      auto g           = static_cast<StateElement*>(params.ptr_final_state) + state_offset;
-      using StateVec   = mutlass::Array<StateElement, kStateVec>;
-      using ElementVec = mutlass::Array<Element, kStateVec>;
-      for (int i = 0; i < kStateVecsPerThread; ++i) {
-        int const  vec_idx = local_tid + i * NumProducerThreads;
-        int const  v       = vec_idx / (kHeadDim / kStateVec);
-        int const  h0      = (vec_idx % (kHeadDim / kStateVec)) * kStateVec;
-        ElementVec packed =
-            *reinterpret_cast<ElementVec const*>(&sState(make_coord(int(TileRowFromInternal{}(v)), h0)));
-        *reinterpret_cast<StateVec*>(g + v * kHeadDim + h0) = unpack_to<StateElement, kStateVec>(packed);
+      int32_t state_idx = params.ptr_state_indices[work_desc.seq_idx];
+      MUTLASS_PRAGMA_NO_UNROLL
+      for (int slice = 0; slice < kValueSlices; ++slice) {
+        auto    sState       = make_tensor(make_smem_ptr(shared_storage.smem_state[slice].data()), SmemLayoutState{});
+        int64_t state_offset = (int64_t(state_idx) * problem_size.H + work_desc.head_idx) * kHeadDim * kHeadDim +
+                               int64_t(work_desc.value_start + slice * kValueTile) * kHeadDim;
+        auto g           = static_cast<StateElement*>(params.ptr_final_state) + state_offset;
+        using StateVec   = mutlass::Array<StateElement, kStateVec>;
+        using ElementVec = mutlass::Array<Element, kStateVec>;
+        for (int i = 0; i < kStateVecsPerThread; ++i) {
+          int const  vec_idx = local_tid + i * NumProducerThreads;
+          int const  v       = vec_idx / (kHeadDim / kStateVec);
+          int const  h0      = (vec_idx % (kHeadDim / kStateVec)) * kStateVec;
+          ElementVec packed =
+              *reinterpret_cast<ElementVec const*>(&sState(make_coord(int(TileRowFromInternal{}(v)), h0)));
+          *reinterpret_cast<StateVec*>(g + v * kHeadDim + h0) = unpack_to<StateElement, kStateVec>(packed);
+        }
       }
     }
   }
@@ -850,38 +814,42 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
   // so B's N coordinate s carries logical headDim k = 16 * (s % 8) + s / 8.
 
   template <class TensorState>
-  static MUTLASS_DEVICE void issue_state_update(
-      TensorState& rState, SharedStorage& shared_storage, int stage, int k_stage, int local_tid, uint32_t phase) {
+  static MUTLASS_DEVICE void issue_state_update(TensorState&   tCrState,
+                                                SharedStorage& shared_storage,
+                                                int            stage,
+                                                int            k_stage,
+                                                int            slice,
+                                                int            local_tid,
+                                                Pipeline&      pipeline,
+                                                PipelineState  read) {
     auto sKRestored =
         make_tensor(make_smem_ptr(shared_storage.smem_k_restored.data()), SmemLayoutKRestored{})(_, _, k_stage);
-    auto sU = make_tensor(make_smem_ptr(shared_storage.smem_u.data()), SmemLayoutU{})(_, _, stage);
+    auto sU = make_tensor(make_smem_ptr(shared_storage.smem_u[slice].data()), SmemLayoutU{})(_, _, stage);
 
     TiledMmaKU tiled_mma_ku;
     auto       thr_mma_ku = tiled_mma_ku.get_thread_slice(local_tid);
 
-    auto tSsU         = thr_mma_ku.partition_A(sU);          // A = U^T (M = value)
-    auto tSsKRestored = thr_mma_ku.partition_B(sKRestored);  // B = kr  (N = headDim)
-    auto tSrU         = thr_mma_ku.make_fragment_A(tSsU);
-    auto tSrKRestored = thr_mma_ku.make_fragment_B(tSsKRestored);
+    auto tCsU         = thr_mma_ku.partition_A(sU);          // A = U^T (M = value)
+    auto tCsKRestored = thr_mma_ku.partition_B(sKRestored);  // B = kr  (N = headDim)
+    auto tCrU         = thr_mma_ku.make_fragment_A(tCsU);
+    auto tCrKRestored = thr_mma_ku.make_fragment_B(tCsKRestored);
 
-    // U_i is the output squad's; UK cannot read it until UReady_i.  The phase is
-    // the chunk parity, not the (single) stage index.
-    wait_warp(BarrierMap::UReady, int(phase));
-    gemm(tiled_mma_ku, rState, tSrU, tSrKRestored, rState);
+    auto& slice_pipeline = pipeline.slices[slice];
+    slice_pipeline.u.consumer_wait(read);
+    gemm(tiled_mma_ku, tCrState, tCrU, tCrKRestored, tCrState);
     mate::warpsquad_commit_batch();
   }
 
   // The four producer warps, one ring each.  A ring is published by its own
   // producer warp and retired by the consumer squad(s) that read it, so the
   // producer's `empty` wait is the fence that stops it overwriting a tile while a
-  // squad still reads it.  `sequence` is the role's own chunk counter: it runs
-  // across work items, so the barrier phases stay in step with the consumers.
+  // squad still reads it. Pipeline cursors advance once per chunk.
   template <class ProblemSize, class WorkDesc>
   MUTLASS_DEVICE static void load(SharedStorage&     shared_storage,
                                   Params const&      params,
                                   ProblemSize const& problem_size,
                                   WorkDesc const&    work_desc,
-                                  int&               sequence,
+                                  Pipeline&          pipeline,
                                   int                local_tid) {
     int const lane          = mutlass::canonical_lane_idx();
     int const producer_warp = local_tid / mutlass::NumThreadsPerWarp;
@@ -890,11 +858,11 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
       int32_t records = Components::workspace_records(problem_size);
       int32_t outer   = records * problem_size.H;
       MUTLASS_PRAGMA_NO_UNROLL
-      for (int chunk_idx = 0; chunk_idx < work_desc.n_chunks; ++chunk_idx, ++sequence) {
+      for (int chunk_idx = 0; chunk_idx < work_desc.n_chunks; ++chunk_idx) {
+        auto    write  = mutlass::make_producer_start_state_warpspecialized<PipelineAsync>().advance(chunk_idx);
         int64_t record = Workspace::record(problem_size, work_desc, chunk_idx);
-        // Take the stage back from the output squad: it arrives on empty once it
-        // has retired the tile.
-        DecayedRing::wait_empty(sequence);
+        // Take the stage back from the output squads: each arrives on empty once
+        // it has retired the tile.
         auto g_decayed =
             params.tme_workspace_decayed.get_tme_tensor(make_shape(Int<2 * kChunk>{}, Int<kHeadDim>{}, outer));
         auto s_decayed = make_tensor(make_smem_ptr(shared_storage.smem_decayed.data()), SmemLayoutDecayed{});
@@ -904,11 +872,10 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
         if (lane == 0) {
           // Announce the TME transaction -- it has to be on the barrier BEFORE the
           // copy is issued -- then issue it.
-          int const full = DecayedRing::full(sequence);
-          named_barrier_arrive_and_expect_tx(full, uint32_t(2 * KTileBytes));
-          copy(params.tme_workspace_decayed.with(named_barrier_id(full)),
+          pipeline.decayed.producer_acquire(write);
+          copy(params.tme_workspace_decayed.with(pipeline.decayed.producer_get_barrier_id(write)),
                tDgD(_, int32_t(record)),
-               tDsD(_, DecayedRing::stage(sequence)));
+               tDsD(_, write.index()));
         }
       }
     } else if (producer_warp == 1) {
@@ -916,62 +883,57 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
       int32_t records = Components::workspace_records(problem_size);
       int32_t outer   = records * problem_size.H;
       MUTLASS_PRAGMA_NO_UNROLL
-      for (int chunk_idx = 0; chunk_idx < work_desc.n_chunks; ++chunk_idx, ++sequence) {
+      for (int chunk_idx = 0; chunk_idx < work_desc.n_chunks; ++chunk_idx) {
+        auto    write  = mutlass::make_producer_start_state_warpspecialized<PipelineAsync>().advance(chunk_idx);
         int64_t record = Workspace::record(problem_size, work_desc, chunk_idx);
-        RestoredRing::wait_empty(sequence);
         auto g_kr = params.tme_workspace_k_restored.get_tme_tensor(make_shape(Int<kHeadDim>{}, Int<kChunk>{}, outer));
         auto s_kr = make_tensor(make_smem_ptr(shared_storage.smem_k_restored.data()), SmemLayoutKRestored{});
         auto cta_tme_kr = params.tme_workspace_k_restored.get_slice(_0{});
         auto tKRgKR     = group_modes<0, 3>(cta_tme_kr.partition_S(g_kr));
         auto tKRsKR     = group_modes<0, 3>(cta_tme_kr.partition_D(s_kr));
         if (lane == 0) {
-          int const full = RestoredRing::full(sequence);
-          named_barrier_arrive_and_expect_tx(full, uint32_t(KRestoredTileBytes));
-          copy(params.tme_workspace_k_restored.with(named_barrier_id(full)),
+          pipeline.restored.producer_acquire(write);
+          copy(params.tme_workspace_k_restored.with(pipeline.restored.producer_get_barrier_id(write)),
                tKRgKR(_, int32_t(record)),
-               tKRsKR(_, RestoredRing::stage(sequence)));
+               tKRsKR(_, write.index()));
         }
       }
     } else if (producer_warp == 2) {
-      // V: one kValueTile x kChunk TME tile per chunk.  The ring is one deep and
-      // the tiling is V's own, so the proven partition_SD is reused; the only
-      // thing it asks its `pipeline` for is the barrier id it fills.
-      VRingHooks v_hooks;
-      LoadV      load_v(params.tme_v, v_hooks, shared_storage.smem_v_raw);
-      auto       v_src_dst = load_v.partition_SD(problem_size, TileShapeV{}, work_desc);
-      VRingState v_state;
+      // All value slices share one transaction barrier for this chunk.
       MUTLASS_PRAGMA_NO_UNROLL
-      for (int chunk_idx = 0; chunk_idx < work_desc.n_chunks; ++chunk_idx, ++sequence) {
-        VRing::wait_empty(sequence);
+      for (int chunk_idx = 0; chunk_idx < work_desc.n_chunks; ++chunk_idx) {
+        auto write = mutlass::make_producer_start_state_warpspecialized<PipelineAsync>().advance(chunk_idx);
         if (lane == 0) {
-          named_barrier_arrive_and_expect_tx(VRing::full(sequence), uint32_t(VTileBytes));
+          pipeline.v.producer_acquire(write);
         }
-        __syncwarp();
-        // `step` takes BOTH the smem stage and the barrier id from the state it is
-        // handed, so that state and the ring have to name the same stage.  It is
-        // built once per work item and starts at 0, while `sequence` deliberately
-        // survives across them, so the two agreed only while the ring was one
-        // stage deep.  Seed it from the ring, which is the one owner of the stage.
-        v_state.stage = VRing::stage(sequence);
-        load_v.template step<false>(v_src_dst, chunk_idx, v_state);
+        MUTLASS_PRAGMA_UNROLL
+        for (int slice = 0; slice < kValueSlices; ++slice) {
+          WorkDesc slice_desc = work_desc;
+          slice_desc.value_start += slice * kValueTile;
+          LoadV load_v(params.tme_v, pipeline.v, shared_storage.smem_v_raw[slice]);
+          auto  v_src_dst = load_v.partition_SD(problem_size, TileShapeV{}, slice_desc);
+          // step increments its state in lane zero. Give every slice a copy
+          // so all slices of this chunk complete the same barrier.
+          auto v_state = write;
+          load_v.template step<false>(v_src_dst, chunk_idx, v_state);
+        }
       }
     } else {
       // inverse, P and the chunk total: all three are tiny, so they ride async
       // LDGSTS and one ldgsts_wait retires the copies.  The whole warp takes part;
-      // the arrive publishes them to both consumer squads.
+      // the arrive publishes them to every consumer squad.
       MUTLASS_PRAGMA_NO_UNROLL
-      for (int chunk_idx = 0; chunk_idx < work_desc.n_chunks; ++chunk_idx, ++sequence) {
+      for (int chunk_idx = 0; chunk_idx < work_desc.n_chunks; ++chunk_idx) {
+        auto    write  = mutlass::make_producer_start_state_warpspecialized<PipelineAsync>().advance(chunk_idx);
         int64_t record = Workspace::record(problem_size, work_desc, chunk_idx);
-        InvPRing::wait_empty(sequence);
-        int const     g_stage = InvPRing::stage(sequence);
+        pipeline.invp.producer_acquire(write);
+        int const     g_stage = write.index();
         int64_t const rec     = int64_t(record);
         // Chunk-major: inverse and P live at the same in-record offset, but the
         // records are strided by Workspace::RecordStride, not by the 16x16 field.
-        int64_t const  base      = rec * Workspace::RecordStride;
-        auto           s_inverse = make_tensor(make_smem_ptr(shared_storage.smem_inverse.data()), SmemLayoutInverseA{});
-        auto           s_p       = make_tensor(make_smem_ptr(shared_storage.smem_p.data()), SmemLayoutP{});
-        Element const* g_inverse = params.ptr_workspace_inverse + base;
-        Element const* g_p       = params.ptr_workspace_p + base;
+        int64_t const  base = rec * Workspace::RecordStride;
+        auto           s_p  = make_tensor(make_smem_ptr(shared_storage.smem_p.data()), SmemLayoutP{});
+        Element const* g_p  = params.ptr_workspace_p + base;
         // The staging tile is a swizzled SQMMA operand, so it is filled at
         // layout coordinates; inverse and P share one pass.  Each lane owns
         // eight contiguous elements (half a row), so one in-flight 16 B LDGSTS
@@ -979,20 +941,15 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
         {
           GmemTiledCopyInvP tiled_invp;
           auto              thr_invp = tiled_invp.get_thread_slice(lane);
-          auto              g_invp   = make_tensor(make_gmem_ptr(g_inverse),
-                                    make_layout(make_shape(Int<kChunk>{}, Int<kChunk>{}), StrideInvPTile{}));
           auto              g_pt =
               make_tensor(make_gmem_ptr(g_p), make_layout(make_shape(Int<kChunk>{}, Int<kChunk>{}), StrideInvPTile{}));
-          copy(tiled_invp.with(params.desc_inverse),
-               thr_invp.partition_S(g_invp),
-               thr_invp.partition_D(s_inverse(_, _, g_stage)));
           copy(tiled_invp.with(params.desc_p), thr_invp.partition_S(g_pt), thr_invp.partition_D(s_p(_, _, g_stage)));
         }
         // The total is one flat 128-wide row per chunk: a plain robust LDGSTS.
         {
           GmemTiledCopyTotal tiled_total;
           auto               thr_total = tiled_total.get_thread_slice(lane);
-          auto g_total = make_tensor(make_gmem_ptr(params.ptr_workspace_total + rec * Workspace::RecordStride),
+          auto g_total = make_tensor(make_gmem_ptr(params.ptr_workspace_total + rec * Workspace::RecordStrideFloat),
                                      make_layout(make_shape(_1{}, Int<kHeadDim>{}), StrideTotalTile{}));
           auto s_total = make_tensor(make_smem_ptr(shared_storage.smem_total.data() + g_stage * kHeadDim),
                                      make_layout(make_shape(_1{}, Int<kHeadDim>{}), StrideTotalTile{}));
@@ -1002,7 +959,7 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
         // stage to the consumers.
         mute::ldgsts_wait();
         __syncwarp();
-        InvPRing::publish(sequence);
+        commit_warp(pipeline.invp, write);
       }
     }
   }
@@ -1012,7 +969,7 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
                                                      Params const&      params,
                                                      ProblemSize const& problem_size,
                                                      WorkDesc const&    work_desc,
-                                                     int&               sequence,
+                                                     Pipeline&          pipeline,
                                                      int                local_tid,
                                                      uint32_t           item_idx) {
     // Keep the ring phase across chunks of this work item.
@@ -1032,12 +989,14 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
       // count is NumProducerWarps (4): it completes 32 times per work item, and
       // 32 is even, so the net phase looks right while the rendezvous does
       // nothing.  `sync_warp_squad` arrives once per warp and waits every lane.
-      sync_warp_squad(BarrierMap::Seeded);
-      load(shared_storage, params, problem_size, work_desc, sequence, local_tid);
+      sync_warp_squad(SeededBarrier);
+      load(shared_storage, params, problem_size, work_desc, pipeline, local_tid);
       // The state squad owns the state export; wait for its drain before writing
       // this item's final rows back to gmem.
-      wait_warp(BarrierMap::Drained, int(sd_phase));
-      state_drain(shared_storage, params, problem_size, work_desc, local_tid);
+      wait_warp(DrainedBarrier, int(sd_phase));
+      if constexpr (!std::is_same_v<StateElement, float>) {
+        state_drain(shared_storage, params, problem_size, work_desc, local_tid);
+      }
     }
   }
 
@@ -1046,60 +1005,82 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
                                                   Params const&      params,
                                                   ProblemSize const& problem_size,
                                                   WorkDesc const&    work_desc,
-                                                  int&               sequence,
+                                                  Pipeline&          pipeline,
+                                                  int                slice,
                                                   int                local_tid,
                                                   uint32_t           item_idx) {
-    auto       sState = make_tensor(make_smem_ptr(shared_storage.smem_state.data()), SmemLayoutState{});
+    auto&      slice_pipeline = pipeline.slices[slice];
+    auto       sState         = make_tensor(make_smem_ptr(shared_storage.smem_state[slice].data()), SmemLayoutState{});
     TiledMmaKU tiled_mma_ku;
-    auto       rState = partition_fragment_C(tiled_mma_ku, take<0, 2>(TileShapeKU{}));
+    auto       tCrState = partition_fragment_C(tiled_mma_ku, take<0, 2>(TileShapeKU{}));
 
     uint32_t const sd_phase = item_idx & 1u;
 
-    // ---- S_0 comes from the producer's tile (it owns the state gmem traffic) --
-    wait_warp(BarrierMap::Seeded, int(sd_phase));
+    // FP32 S_0 bypasses the activation-typed tile. The producer still seeds
+    // that tile for DS and snapshots, preserving its publication protocol.
+    wait_warp(SeededBarrier, int(sd_phase));
     {
-      auto thr_mma_ku     = tiled_mma_ku.get_thread_slice(local_tid);
-      auto cState         = make_identity_tensor(make_shape(Int<kValueTile>{}, Int<kHeadDim>{}));
-      auto tCcState       = thr_mma_ku.partition_C(cState);
-      using ElementVec8   = mutlass::Array<Element, 8>;
-      using FloatVec8     = mutlass::Array<float, 8>;
-      auto      rStateVec = recast<FloatVec8>(rState);
-      int const k0        = 16 * (local_tid % mutlass::NumThreadsPerWarp % 8);
+      auto thr_mma_ku       = tiled_mma_ku.get_thread_slice(local_tid);
+      auto cState           = make_identity_tensor(make_shape(Int<kValueTile>{}, Int<kHeadDim>{}));
+      auto tCcState         = thr_mma_ku.partition_C(cState);
+      using ElementVec8     = mutlass::Array<Element, 8>;
+      using FloatVec8       = mutlass::Array<float, 8>;
+      auto      tCrStateVec = recast<FloatVec8>(tCrState);
+      int const k0          = 16 * (local_tid % mutlass::NumThreadsPerWarp % 8);
       MUTLASS_PRAGMA_UNROLL
       for (int j = 0; j < 8; ++j) {
-        int const         row    = int(get<0>(tCcState(8 * j)));
-        ElementVec8 const packed = *reinterpret_cast<ElementVec8 const*>(&sState(make_coord(row, k0 + 8 * (j % 2))));
-        rStateVec(j)             = unpack_to<float, 8>(packed);
+        int const row = int(get<0>(tCcState(8 * j)));
+        int const key = k0 + 8 * (j % 2);
+        if constexpr (std::is_same_v<StateElement, float>) {
+          FloatVec8 value{};
+          if constexpr (HasStateIn) {
+            using StateRowFromTileRow = decltype(mute::right_inverse(TileRowFromInternal{}));
+            int32_t const state_idx   = params.ptr_state_indices[work_desc.seq_idx];
+            int64_t const offset =
+                (int64_t(state_idx) * problem_size.H + work_desc.head_idx) * kHeadDim * kHeadDim +
+                int64_t(work_desc.value_start + slice * kValueTile + int(StateRowFromTileRow{}(row))) * kHeadDim + key;
+            value = *reinterpret_cast<FloatVec8 const*>(static_cast<float const*>(params.ptr_initial_state) + offset);
+          }
+          tCrStateVec(j) = value;
+        } else {
+          ElementVec8 const packed = *reinterpret_cast<ElementVec8 const*>(&sState(make_coord(row, key)));
+          tCrStateVec(j)           = unpack_to<float, 8>(packed);
+        }
       }
     }
 
     MUTLASS_PRAGMA_NO_UNROLL
     for (int chunk_idx = 0; chunk_idx < work_desc.n_chunks; ++chunk_idx) {
+      // The trip count is uniform within each role. Let the compiler retire
+      // sibling-role varlen metadata before allocating the state accumulator.
+      if constexpr (IsVarlen && HasChunkStatesOut && kValueSlices > 1) {
+        __musa_loop_transparent_outermost();
+      }
+      // One CTA owns one chain; derive both cursors from its chunk ordinal.
+      auto read  = PipelineState{}.advance(chunk_idx);
+      auto write = mutlass::make_producer_start_state_warpspecialized<PipelineAsync>().advance(chunk_idx);
       // The smem tile holds exactly S_i (the state entering this chunk) here:
       // state_seed wrote S_0, the previous iteration's commit_state wrote S_i.
       // Snapshot it before this iteration's overwrite.  Compile-time gated, so
       // the default (feature-off) instantiation has no trace of it.
       if constexpr (HasChunkStatesOut) {
-        store_chunk_states_for_chunk(params, problem_size, work_desc, shared_storage, chunk_idx, local_tid);
+        store_chunk_states_for_chunk(params, problem_size, work_desc, shared_storage, chunk_idx, slice, local_tid);
       }
 
       // The chunk's decay total arrives on the inverse/P ring (LDGSTS).
-      InvPRing::wait(sequence);
-      scale_state(rState, shared_storage.smem_total.data() + InvPRing::stage(sequence) * kHeadDim, local_tid);
-      // The total is this squad's half of the ring; the output squad retires
-      // inverse and P, so `empty` only flips once both halves have arrived.
-      InvPRing::release(sequence);
+      pipeline.invp.consumer_wait(read);
+      scale_state(tCrState, shared_storage.smem_total.data() + read.index() * kHeadDim, local_tid);
+      // The total is this squad's share of the ring; the output squads retire
+      // inverse and P, so `empty` only flips once every squad has arrived.
+      release_warp(pipeline.invp, read);
+      pipeline.restored.consumer_wait(read);
+      int const k_stage = read.index();
 
-      RestoredRing::wait(sequence);
-      int const k_stage = RestoredRing::stage(sequence);
-
-      // BarrierMap::UReady is a per-chunk handshake (the output squad arrives once per chunk),
-      // so its phase is the chunk parity, not the ring phase.
-      issue_state_update(rState, shared_storage, k_stage, k_stage, local_tid, uint32_t(sequence & 1));
+      issue_state_update(tCrState, shared_storage, k_stage, k_stage, slice, local_tid, pipeline, read);
       mate::warpsquad_wait<0>();
 
-      RestoredRing::release(sequence);
-
+      release_warp(pipeline.restored, read);
+      release_warp(slice_pipeline.u, read);
       // This overwrites the tile the snapshot TME store is still reading, so the
       // store has to be retired first.  Only its issuing lane can wait on it;
       // the rendezvous is what tells the other three warps the tile is free.
@@ -1110,15 +1091,42 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
           tme_store_wait();
         }
         __syncwarp();
-        named_barrier_arrive_and_wait(kStateSnapshotBarrier);
+        slice_pipeline.snapshot.producer_acquire(write);
+        commit_warp(slice_pipeline.snapshot, write);
+        slice_pipeline.snapshot.consumer_wait(read);
+        release_warp(slice_pipeline.snapshot, read);
       }
-      commit_state(sState, rState, local_tid);
-      // Publish S_{i+1} as soon as it is in the tile: the output squad reads it
-      // for the next chunk's DS.  The squad rendezvous first, so the publish means
-      // "all four warps have written", not "this warp has".
-      sync_warp_squad(BarrierMap::Local + 0);
-      arrive_warp(BarrierMap::StateCommitted);
-      ++sequence;
+      slice_pipeline.state.producer_acquire(write);
+      commit_state(sState, tCrState, local_tid);
+      // Publish S_{i+1} to the next chunk's DS. The full barrier completes
+      // only after all four state warps have written their rows.
+      commit_warp(slice_pipeline.state, write);
+      // A checkpoint reads the entire tile, including other warps' rows.
+      // Without checkpoints this squad only reads its register state next.
+      if constexpr (HasChunkStatesOut) {
+        slice_pipeline.state.consumer_wait(read);
+        release_warp(slice_pipeline.state, read);
+      }
+    }
+
+    if constexpr (HasStateOut && std::is_same_v<StateElement, float>) {
+      auto thr_mma_ku           = tiled_mma_ku.get_thread_slice(local_tid);
+      auto cState               = make_identity_tensor(make_shape(Int<kValueTile>{}, Int<kHeadDim>{}));
+      auto tCcState             = thr_mma_ku.partition_C(cState);
+      using FloatVec8           = mutlass::Array<float, 8>;
+      using StateRowFromTileRow = decltype(mute::right_inverse(TileRowFromInternal{}));
+      auto          tCrStateVec = recast<FloatVec8 const>(tCrState);
+      int const     k0          = 16 * (local_tid % mutlass::NumThreadsPerWarp % 8);
+      int32_t const state_idx   = params.ptr_state_indices[work_desc.seq_idx];
+      MUTLASS_PRAGMA_UNROLL
+      for (int j = 0; j < 8; ++j) {
+        int const     row = int(get<0>(tCcState(8 * j)));
+        int64_t const offset =
+            (int64_t(state_idx) * problem_size.H + work_desc.head_idx) * kHeadDim * kHeadDim +
+            int64_t(work_desc.value_start + slice * kValueTile + int(StateRowFromTileRow{}(row))) * kHeadDim + k0 +
+            8 * (j % 2);
+        *reinterpret_cast<FloatVec8*>(static_cast<float*>(params.ptr_final_state) + offset) = tCrStateVec(j);
+      }
     }
 
     if constexpr (HasChunkStatesOut) {
@@ -1130,7 +1138,7 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
       }
       __syncwarp();
     }
-    arrive_warp(BarrierMap::Drained);
+    arrive_warp(DrainedBarrier);
   }
 
   template <class ProblemSize, class WorkDesc>
@@ -1138,66 +1146,75 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
                                                    Params const&      params,
                                                    ProblemSize const& problem_size,
                                                    WorkDesc const&    work_desc,
-                                                   int&               sequence,
+                                                   Pipeline&          pipeline,
+                                                   int                slice,
                                                    int                local_tid) {
+    auto& slice_pipeline = pipeline.slices[slice];
     MUTLASS_PRAGMA_NO_UNROLL
-    for (int chunk_idx = 0; chunk_idx < work_desc.n_chunks; ++chunk_idx, ++sequence) {
+    for (int chunk_idx = 0; chunk_idx < work_desc.n_chunks; ++chunk_idx) {
+      // The trip count is uniform within each role. Let the compiler retire
+      // sibling-role varlen metadata before allocating the state accumulator.
+      if constexpr (IsVarlen && HasChunkStatesOut && kValueSlices > 1) {
+        __musa_loop_transparent_outermost();
+      }
+      // One CTA owns one chain; derive both cursors from its chunk ordinal.
+      auto read  = PipelineState{}.advance(chunk_idx);
+      auto write = mutlass::make_producer_start_state_warpspecialized<PipelineAsync>().advance(chunk_idx);
       // The decayed tile for this chunk, published by producer warp 0.
-      DecayedRing::wait(sequence);
-      int const stage = DecayedRing::stage(sequence);
+      pipeline.decayed.consumer_wait(read);
+      int const stage = read.index();
 
       // The DS accumulator is [K rows | Q rows] per lane.  The Q half is
       // q_decayed @ S, which is exactly this chunk's output accumulator: both
       // MMAs give a lane the same row and the same value columns, so P@U
       // accumulates straight into those registers later on.
       TiledMmaDS tiled_mma_ds;
-      auto       acc_ds = partition_fragment_C(tiled_mma_ds, take<0, 2>(TileShapeDS{}));
+      auto       tCrDS = partition_fragment_C(tiled_mma_ds, take<0, 2>(TileShapeDS{}));
 
       {
-        // The state tile holds S_i, which the state squad published at the end of
-        // the previous chunk -- one phase earlier.  The very first chunk of the
-        // CTA reads the item's seed and must not wait.
-        //
-        // The wait is keyed on the GLOBAL chunk index, not on `chunk_idx`: the U
-        // tile is single-buffered, and this is also what stops the first chunk of
-        // a later work item from overwriting the U a still-running state squad is
-        // reading at the tail of the previous item.  With two stages the stage
-        // index covered that for free; with one it has to be a handshake.
-        if (sequence > 0) {
-          wait_warp(BarrierMap::StateCommitted, (sequence - 1) & 1);
+        // Chunk zero reads the seed. Later chunks consume the preceding
+        // state publication, releasing it after DS completes its shared read.
+        if (chunk_idx > 0) {
+          slice_pipeline.state.consumer_wait(PipelineState{}.advance(chunk_idx - 1));
         }
 
         auto sDecayed =
             make_tensor(make_smem_ptr(shared_storage.smem_decayed.data()), SmemLayoutDecayed{})(_, _, stage);
-        auto sState = make_tensor(make_smem_ptr(shared_storage.smem_state.data()), SmemLayoutState{});
+        auto sState = make_tensor(make_smem_ptr(shared_storage.smem_state[slice].data()), SmemLayoutState{});
 
         // DS is an output-squad MMA.  Its K rows are consumed immediately for
         // the residual; its Q rows are scattered into the small QS-layout bridge
         // because DS and QS intentionally have different warp ownership.
         // For the singleton DS atom, physical_row = 4*warp + (lane>>3) +
         // 16*(slot>>3); hence the first two warps are K and the last two Q.
-        auto thr_mma_ds = tiled_mma_ds.get_thread_slice(local_tid);
-        auto tSsDecayed = thr_mma_ds.partition_A(sDecayed);
-        auto tSsState   = thr_mma_ds.partition_B(sState);
-        auto tSrDecayed = thr_mma_ds.make_fragment_A(tSsDecayed);
-        auto tSrState   = thr_mma_ds.make_fragment_B(tSsState);
-        clear(acc_ds);
-        gemm(tiled_mma_ds, acc_ds, tSrDecayed, tSrState, acc_ds);
+        auto thr_mma_ds    = tiled_mma_ds.get_thread_slice(local_tid);
+        auto tCsDecayed    = thr_mma_ds.partition_A(sDecayed);
+        auto tCsState      = thr_mma_ds.partition_B(sState);
+        auto tCrDecayed    = thr_mma_ds.make_fragment_A(tCsDecayed);
+        auto tCrStateInput = thr_mma_ds.make_fragment_B(tCsState);
+        clear(tCrDS);
+        gemm(tiled_mma_ds, tCrDS, tCrDecayed, tCrStateInput, tCrDS);
         mate::warpsquad_commit_batch();
         mate::warpsquad_wait<0>();
 
         // Decayed is dead as soon as the DS SQMMA completes.  Hand its ring back
         // before the residual/QState scatter so producer warp 0 can prefetch the
         // next chunk while output still consumes V and the register fragment.
-        DecayedRing::release(sequence);
+        release_warp(pipeline.decayed, read);
+        if (chunk_idx > 0) {
+          release_warp(slice_pipeline.state, PipelineState{}.advance(chunk_idx - 1));
+        }
+        // U is shared by the output and state SQMMAs; both release it only
+        // after their last read, before this chunk's residual overwrites it.
+        slice_pipeline.u.producer_acquire(write);
 
         // V is not consumed by Decayed@State.  Defer its wait until the DS
         // fragment is ready so producer warp 2 can overlap the V TME load with
         // both DS SQMMA instructions.
-        VRing::wait(sequence);
-        auto sU      = make_tensor(make_smem_ptr(shared_storage.smem_u.data()), SmemLayoutU{})(_, _, stage);
-        int  v_stage = VRing::stage(sequence);
-        auto sV      = make_tensor(make_smem_ptr(shared_storage.smem_v_raw.data()), SmemLayoutV{})(_, _, v_stage);
+        pipeline.v.consumer_wait(read);
+        auto sU      = make_tensor(make_smem_ptr(shared_storage.smem_u[slice].data()), SmemLayoutU{})(_, _, stage);
+        int  v_stage = read.index();
+        auto sV = make_tensor(make_smem_ptr(shared_storage.smem_v_raw[slice].data()), SmemLayoutV{})(_, _, v_stage);
 
         auto cDS  = make_identity_tensor(take<0, 2>(TileShapeDS{}));
         auto tDcD = thr_mma_ds.partition_C(cDS);
@@ -1209,8 +1226,8 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
         using AccumResidualVec = mutlass::Array<float, R2SFragmentSize>;
         using ElementVec       = mutlass::Array<Element, R2SFragmentSize>;
         using QStateVec        = mutlass::Array<float, R2SFragmentSize>;
-        auto acc_ds_vec        = recast<AccumResidualVec const>(acc_ds);
-        static_assert(decltype(size(acc_ds_vec))::value == 2);
+        auto tCrDSVec          = recast<AccumResidualVec const>(tCrDS);
+        static_assert(decltype(size(tCrDSVec))::value == 2);
         {
           // residual = V - K_decayed @ S, straight into U
           constexpr int    base            = 0;
@@ -1221,40 +1238,39 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
           ElementVec       v               = *reinterpret_cast<ElementVec const*>(&sV(tile_row, state_row));
           AccumResidualVec residual        = unpack_to<float, R2SFragmentSize>(v);
           auto*            residual_float4 = reinterpret_cast<float4*>(&residual);
-          auto*            acc_ds_float4   = reinterpret_cast<float4 const*>(&acc_ds_vec(0));
+          auto*            acc_ds_float4   = reinterpret_cast<float4 const*>(&tCrDSVec(0));
           MUTLASS_PRAGMA_UNROLL
           for (int i = 0; i < R2SFragmentSize / 4; ++i) {
             residual_float4[i] = simd::vsub(residual_float4[i], acc_ds_float4[i]);
           }
-          *reinterpret_cast<ElementVec*>(&sU(tile_row, state_row)) = pack_from<Element, R2SFragmentSize>(residual);
+          MUTLASS_PRAGMA_UNROLL
+          for (int j = 0; j < R2SFragmentSize; ++j) {
+            int const n = int(get<1>(tDcD(base + j)));
+            int const m = k_state_row(int(get<0>(tDcD(base + j))));
+            sU(n, m)    = Element(residual[j]);
+          }
         }
-        // (the Q half stays in acc_ds and becomes the P@U accumulator below)
-        VRing::release(sequence);
-        // The residual tile is written by all four warps and read back by all of
-        // them, so this is a squad-internal rendezvous before inverse_residual.
-        sync_warp_squad(BarrierMap::Local + 1);
+        // (the Q half stays in tCrDS and becomes the P@U accumulator below)
+        release_warp(pipeline.v, read);
       }
 
       {
-        InvPRing::wait(sequence);
-        int const g_stage = InvPRing::stage(sequence);
+        pipeline.invp.consumer_wait(read);
+        int const g_stage = read.index();
         auto      sP      = make_tensor(make_smem_ptr(shared_storage.smem_p.data()), SmemLayoutP{})(_, _, g_stage);
-        auto      sU      = make_tensor(make_smem_ptr(shared_storage.smem_u.data()), SmemLayoutU{})(_, _, stage);
-        // Inverse(residual) remains in the output squad.  It overwrites the
-        // residual in smem_u with U and signals the state squads to consume it.
-        inverse_residual(shared_storage, stage, g_stage, local_tid);
-        // BarrierMap::UReady is arrived once per CHUNK, not once per ring stage, so its phase
-        // is the chunk parity even when a ring is deeper than one.
-        wait_warp(BarrierMap::UReady, sequence & 1);
+        auto      sU      = make_tensor(make_smem_ptr(shared_storage.smem_u[slice].data()), SmemLayoutU{})(_, _, stage);
+        // Both the state and output squads consume the complete residual.
+        commit_warp(slice_pipeline.u, write);
+        slice_pipeline.u.consumer_wait(read);
 
         TiledMmaPU tiled_mma_pu;
         TiledMmaQS tiled_mma_qs;
         auto       thr_mma_pu = tiled_mma_pu.get_thread_slice(local_tid);
         auto       thr_mma_qs = tiled_mma_qs.get_thread_slice(local_tid);
-        auto       tSsP       = thr_mma_pu.partition_A(sP);
-        auto       tSsU       = thr_mma_pu.partition_B(sU);
-        auto       tSrP       = thr_mma_pu.make_fragment_A(tSsP);
-        auto       tSrU       = thr_mma_pu.make_fragment_B(tSsU);
+        auto       tCsP       = thr_mma_pu.partition_A(sP);
+        auto       tCsU       = thr_mma_pu.partition_B(sU);
+        auto       tCrP       = thr_mma_pu.make_fragment_A(tCsP);
+        auto       tCrU       = thr_mma_pu.make_fragment_B(tCsU);
         // No clear and no copy: the DS Q half already holds q_decayed @ S, and
         // P@U accumulates on top of it (q@S first, as the reference does).
         // Handing the DS Q half to the P@U gemm as its accumulator is only valid
@@ -1279,31 +1295,32 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
                 decltype(QsCFrag{}.layout()),
                 Layout<mute::tuple<mute::tuple<_2, _4, _1>, _1, _1>, mute::tuple<mute::tuple<_1, _2, _0>, _0, _0>>>,
             "QS/P@U C fragment layout changed: the DS Q half no longer matches it");
-        auto acc_ds_vec = recast<mutlass::Array<float, R2SFragmentSize>>(acc_ds);
-        auto acc_q      = make_tensor(reinterpret_cast<float*>(acc_ds_vec.data() + 1),
-                                 partition_fragment_C(tiled_mma_qs, take<0, 2>(TileShapeQS{})).layout());
-        gemm(tiled_mma_pu, acc_q, tSrP, tSrU, acc_q);
+        auto tCrDSVec = recast<mutlass::Array<float, R2SFragmentSize>>(tCrDS);
+        auto tCrO     = make_tensor(reinterpret_cast<float*>(tCrDSVec.data() + 1),
+                                partition_fragment_C(tiled_mma_qs, take<0, 2>(TileShapeQS{})).layout());
+        gemm(tiled_mma_pu, tCrO, tCrP, tCrU, tCrO);
         mate::warpsquad_commit_batch();
         mate::warpsquad_wait<0>();
+        release_warp(slice_pipeline.u, read);
         // This squad's half of the inverse/P/total ring: P (and inverse) is dead
         // once P@U has been issued; the state squad separately retires the total.
-        InvPRing::release(sequence);
+        release_warp(pipeline.invp, read);
         auto cO   = make_identity_tensor(take<0, 2>(TileShapeQS{}));
         auto tOcO = thr_mma_qs.partition_C(cO);
-        static_assert(decltype(size(acc_q))::value == R2SFragmentSize);
+        static_assert(decltype(size(tCrO))::value == R2SFragmentSize);
 
         int     actual_len = work_desc.actual_len(chunk_idx);
         int64_t token_base = work_desc.tme_token(chunk_idx);
         auto    out_outer  = get<2>(params.stride_out);
         int     row        = int(get<0>(tOcO(0)));
         if (row < actual_len) {
-          using AccumOutputVec         = mutlass::Array<float, R2SFragmentSize>;
-          using ElementOutVec          = mutlass::Array<Element, R2SFragmentSize>;
-          auto          acc_output_vec = recast<AccumOutputVec const>(acc_q);
-          ElementOutVec packed         = pack_from<Element, R2SFragmentSize>(acc_output_vec(0));
-          int           internal_col   = int(get<1>(tOcO(0)));
-          int           natural_col    = int(TileRowFromInternal{}(internal_col)) + work_desc.value_start;
-          int64_t       offset = int64_t(natural_col) + (token_base + row) * int64_t(get<1>(params.stride_out)) +
+          using AccumOutputVec       = mutlass::Array<float, R2SFragmentSize>;
+          using ElementOutVec        = mutlass::Array<Element, R2SFragmentSize>;
+          auto          tCrOVec      = recast<AccumOutputVec const>(tCrO);
+          ElementOutVec packed       = pack_from<Element, R2SFragmentSize>(tCrOVec(0));
+          int           internal_col = int(get<1>(tOcO(0)));
+          int     natural_col = int(TileRowFromInternal{}(internal_col)) + work_desc.value_start + slice * kValueTile;
+          int64_t offset      = int64_t(natural_col) + (token_base + row) * int64_t(get<1>(params.stride_out)) +
                            int64_t(work_desc.head_idx) * int64_t(get<0>(out_outer)) +
                            int64_t(work_desc.tme_batch()) * int64_t(get<1>(out_outer));
           *reinterpret_cast<ElementOutVec*>(params.ptr_out + offset) = packed;
@@ -1318,31 +1335,69 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
                                    Params const&   params,
                                    Problem const&  problem,
                                    WorkDesc const& work,
-                                   int&            sequence) const {
-      kda_recurrence_producer(shared, params, problem, work, sequence, int(threadIdx.x), 0);
+                                   Pipeline&       pipeline) const {
+      kda_recurrence_producer(shared,
+                              params,
+                              problem,
+                              work,
+                              pipeline,
+                              int(threadIdx.x) - WarpSpecRole::ServiceSquad * mutlass::NumThreadsPerWarpSquad,
+                              0);
     }
   };
-  struct OutputConsumer {
+  // Kernel-dispatched consumers keep slice and barrier IDs constant.
+  template <int Slice, bool State>
+  struct ConsumerSlice {
     template <class Problem, class WorkDesc>
     MUTLASS_DEVICE void operator()(SharedStorage&  shared,
                                    Params const&   params,
                                    Problem const&  problem,
                                    WorkDesc const& work,
-                                   int&            sequence) const {
-      kda_recurrence_output(shared, params, problem, work, sequence, int(threadIdx.x) - NumProducerThreads);
+                                   Pipeline&       pipeline) const {
+      int const local_tid = int(threadIdx.x) % mutlass::NumThreadsPerWarpSquad;
+      if constexpr (State) {
+        kda_recurrence_state(shared, params, problem, work, pipeline, Slice, local_tid, 0);
+      } else {
+        kda_recurrence_output(shared, params, problem, work, pipeline, Slice, local_tid);
+      }
     }
   };
-  struct StateConsumer {
+  // Every consumer squad runs this role; its squad index names the slice and
+  // whether it is the slice's output or state squad.  The slice is dispatched
+  // as a constant so its barrier ids and shared-memory offsets stay immediates
+  // (a runtime slice measured 3-6% slower on the one-slice layout).
+  struct ConsumerRole {
+    template <int Slice, class Problem, class WorkDesc>
+    MUTLASS_DEVICE static void run_slice(SharedStorage&  shared,
+                                         Params const&   params,
+                                         Problem const&  problem,
+                                         WorkDesc const& work,
+                                         Pipeline&       pipeline,
+                                         int             squad) {
+      if constexpr (Slice + 1 < kValueSlices) {
+        if (squad / 2 != Slice) {
+          run_slice<Slice + 1>(shared, params, problem, work, pipeline, squad);
+          return;
+        }
+      }
+      int const local_tid = int(threadIdx.x) % mutlass::NumThreadsPerWarpSquad;
+      if (squad % 2 == 0) {
+        kda_recurrence_output(shared, params, problem, work, pipeline, Slice, local_tid);
+      } else {
+        kda_recurrence_state(shared, params, problem, work, pipeline, Slice, local_tid, 0);
+      }
+    }
+
     template <class Problem, class WorkDesc>
     MUTLASS_DEVICE void operator()(SharedStorage&  shared,
                                    Params const&   params,
                                    Problem const&  problem,
                                    WorkDesc const& work,
-                                   int&            sequence) const {
-      kda_recurrence_state(
-          shared, params, problem, work, sequence, int(threadIdx.x) - NumProducerThreads - NumOutputThreads, 0);
+                                   Pipeline&       pipeline) const {
+      run_slice<0>(shared, params, problem, work, pipeline, mutlass::canonical_warp_squad_idx());
     }
   };
+  using ConsumerSquad = ConsumerRole;
   using ProducerWarp0 = ProducerRole;
   using ProducerWarp1 = ProducerRole;
   using ProducerWarp2 = ProducerRole;

@@ -110,6 +110,7 @@ KDA_BOOL_KEYS = (
     "has_gate_params",
     "is_varlen",
     "normalize_qk",
+    "compensated_state_scale",
 )
 KDA_CONFIG_KEYS = (
     "element",
@@ -143,6 +144,7 @@ KDA_DEFAULT_CONFIG = {
     "has_gate_params": True,
     "is_varlen": False,
     "normalize_qk": True,
+    "compensated_state_scale": False,
     "checkpoint_every_n_tokens": 0,
 }
 
@@ -197,6 +199,7 @@ def make_kda_ops_config(
     has_gate_params: bool,
     is_varlen: bool,
     normalize_qk: bool,
+    compensated_state_scale: bool = False,
 ) -> dict[str, object]:
     if dtype not in KDA_DTYPE_FFI:
         raise TypeError("chunk_kda supports torch.float16 and torch.bfloat16 inputs")
@@ -223,6 +226,7 @@ def make_kda_ops_config(
         "has_gate_params": bool(has_gate_params),
         "is_varlen": bool(is_varlen),
         "normalize_qk": bool(normalize_qk),
+        "compensated_state_scale": bool(compensated_state_scale),
     }
 
 
@@ -367,6 +371,7 @@ def _common_suffix(config: Mapping[str, object]) -> str:
         f"_gate_{int(bool(config['has_gate_params']))}"
         f"_varlen_{int(bool(config['is_varlen']))}"
         f"_normqk_{int(bool(config['normalize_qk']))}{seqlens}"
+        f"_scale_{int(bool(config['compensated_state_scale']))}"
     )
 
 
@@ -395,7 +400,7 @@ def _recurrence_suffix(config: Mapping[str, object]) -> str:
         f"_in_{int(bool(config['has_state_in']))}"
         f"_out_{int(bool(config['has_state_out']))}"
         f"_cs_{int(bool(config['has_chunk_states_out']))}"
-        f"{cadence_token}"
+        f"{cadence_token}_scale_{int(bool(config['compensated_state_scale']))}"
     )
 
 

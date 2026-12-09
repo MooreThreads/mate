@@ -15,6 +15,8 @@ using Element = {{ element }};
 using CuSeqlensElement = {{ cu_seqlens_element }};
 using HasGateParamsOption = mate::flat::Option<mate::flat::Tag::HasGateParams,
                                                std::bool_constant<{{ has_gate_params }}>>;
+using CompensatedStateScaleOption =
+    mate::flat::Option<mate::flat::Tag::CompensatedStateScale, std::bool_constant<{{ compensated_state_scale }}>>;
 using IsVarlenOption = mate::flat::Option<mate::flat::Tag::IsVarlen,
                                           std::bool_constant<{{ is_varlen }}>>;
 using NormalizeQKOption = mate::flat::Option<mate::flat::Tag::NormalizeQK,
@@ -33,6 +35,7 @@ using Kernel = typename kda::ChunkKdaPrepareBuilder<{{ arch_tag }},
                                                         StrideK,
                                                         StrideG,
                                                         HasGateParamsOption,
+                                                        CompensatedStateScaleOption,
                                                         IsVarlenOption,
                                                         NormalizeQKOption>::Kernel;
 using Components = typename Kernel::Components;
@@ -53,7 +56,7 @@ void launch_kda_prepare(Element const* q,
                         Element* workspace_kr,
                         Element* workspace_inverse,
                         Element* workspace_p,
-                        Element* workspace_total,
+                        float* workspace_total,
                         int32_t* workspace_metadata,
                         CuSeqlensElement const* cu_seqlens,
                         float const* A_log,
@@ -143,15 +146,15 @@ inline void check_workspace_field(ffi::TensorView x, DLDataType dtype, const cha
 }
 
 inline void check_workspace_total(ffi::TensorView x, ffi::TensorView ref) {
-  CHECK_MUSA(x); CHECK_INPUT_TYPE(x, {{ element_dtype }}); CHECK_DEVICE(ref, x);
+  CHECK_MUSA(x); CHECK_INPUT_TYPE(x, dl_float32); CHECK_DEVICE(ref, x);
   TVM_FFI_ICHECK_GT(x.numel(), 0) << "workspace_total must not be empty";
   TVM_FFI_ICHECK_EQ(x.ndim(), 3) << "workspace_total must be [records, heads, kHeadDim]";
   TVM_FFI_ICHECK_EQ(x.size(2), Components::kHeadDim) << "workspace_total has an unexpected inner dimension";
   TVM_FFI_ICHECK_EQ(x.stride(2), 1) << "workspace_total inner dimension must be contiguous";
-  TVM_FFI_ICHECK_EQ(x.stride(1), Workspace::RecordStride)
-      << "workspace_total must use the chunk-major record stride";
-  TVM_FFI_ICHECK_EQ(x.stride(0), x.size(1) * Workspace::RecordStride)
-      << "workspace_total outer dimension must stride by heads * record stride";
+  TVM_FFI_ICHECK_EQ(x.stride(1), Workspace::RecordStrideFloat)
+      << "workspace_total must use the chunk-major fp32 record stride";
+  TVM_FFI_ICHECK_EQ(x.stride(0), x.size(1) * Workspace::RecordStrideFloat)
+      << "workspace_total outer dimension must stride by heads * fp32 record stride";
 }
 
 // All five views must be slices of the same buffer, at the field offsets
@@ -251,7 +254,7 @@ void {{ func_name }}(ffi::TensorView q,
                      static_cast<Element*>(workspace_decayed.data_ptr()),
                      static_cast<Element*>(workspace_kr.data_ptr()), static_cast<Element*>(workspace_inverse.data_ptr()),
                      static_cast<Element*>(workspace_p.data_ptr()),
-                     static_cast<Element*>(workspace_total.data_ptr()),
+                     static_cast<float*>(workspace_total.data_ptr()),
                      static_cast<int32_t*>(workspace_metadata.data_ptr()),
                      cu_ptr, A_ptr, dt_ptr,
                      stride_q(q), stride_k(k), stride_g(g), static_cast<float>(scale), static_cast<float>(lower_bound),

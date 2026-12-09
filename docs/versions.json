@@ -1,9 +1,13 @@
 {
-  "latest": "0.2.8.post2",
+  "latest": "0.2.8.post3",
   "versions": [
     {
-      "version": "0.2.8.post2",
+      "version": "0.2.8.post3",
       "aliases": ["latest"]
+    },
+    {
+      "version": "0.2.8.post2",
+      "ref": "v0.2.8.post2"
     },
     {
       "version": "0.2.8.post1",

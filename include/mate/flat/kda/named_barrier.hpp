@@ -8,46 +8,31 @@ namespace mate::flat::kda {
 
 using KdaNamedBarrier = uint32_t;
 
-// The prepare kernel's barrier map: the one owner of the ids.  The norm ring is
-// one stage deep, the decayed tile needs a publish side only, and the three raw
-// TME rings are sized by RawRingSize.
-template <int NormRingSize_, int RawRingSize_>
-struct PrepareBarriers {
-  static constexpr int NormRingSize = NormRingSize_;
-  static constexpr int RawRingSize  = RawRingSize_;
-
-  // One rendezvous for the staged P tile, shared by all four consumer warps.  It
-  // also carries the cross-chunk ordering of the staging tile: the four warps
-  // meet here at the end of every chunk, so the separate start-of-chunk
-  // rendezvous -- and the sync inside the nxn inverse collective -- is no longer
-  // needed.
-  // The QK^T hand-off, both directions on one pair: the four consumer warps
-  // arrive KktReady after writing their half of the tile (one pair writes the
-  // KKT matrix, the other stages P), and the solve warp waits that flip before
-  // reading the matrix.  KktFree is armed by the solve warp once it is done with
-  // the matrix.
-  static constexpr int KktReady = 0;
-  static constexpr int KktFree  = KktReady + 1;
-  // K1's hand-off rings, one full/empty pair per stage.  The arrival counts live
-  // in the collective's init loop, next to the roles that arrive there.
-  static constexpr int NormFull  = KktFree + 1;
-  static constexpr int NormEmpty = NormFull + NormRingSize;
-  // The decayed tile is single-staged; its reuse across chunks is ordered by
-  // KktReady's rendezvous, so it needs the publish side only.
-  static constexpr int DecayedReady = NormEmpty + NormRingSize;
-  // One transaction barrier per raw tile, full side only: a raw tile IS the norm
-  // tile, normalized in place, so the free side is NormEmpty.
-  static constexpr int RawQFull    = DecayedReady + NormRingSize;
-  static constexpr int RawKFull    = RawQFull + RawRingSize;
-  static constexpr int RawGFull    = RawKFull + RawRingSize;
-  static constexpr int NumBarriers = RawGFull + RawRingSize;
+// The MP32 prepare kernel's barrier map.
+enum class PrepareBarrier : KdaNamedBarrier {
+  // Reserved from the pre-fold warp-pair protocol.
+  InverseSmemReady = 0,
+  PStagedReady,
+  //   InverseReady - lane 0 of each consumer warp arrives (count 4) once the
+  //     KKT matrix and the staged P tile are written; the solve warp waits on
+  //     it (in producer_inverse_loop, just before it calls the nxn inverse
+  //     collective) before it reads the matrix, and then stages beta on the
+  //     matrix diagonal.
+  //   InverseFree  - lane 0 of the solve warp arrives (count 1) after A_rec
+  //     and the inverse publish; the consumer warps wait on it before their
+  //     next scatter.
+  InverseReady,
+  InverseFree,
+  // The inverse fold (W1a): the solve warp arrives InverseBetaReady (count 1)
+  // once it has staged the solved inverse into the fold's A operand; the
+  // consumer squad waits it before the fold SQMMA.  The fold writes T directly
+  // to gmem, so it has no additional shared-memory rendezvous.
+  InverseBetaReady,
+  NumBarriers,
 };
 
-// The recurrence's barrier map: the one owner of the ids.
-//
-// Both architectures speak this protocol but do not use the same set -- MP31
-// stages a V ring and reserves a state-snapshot barrier that MP32 has no use for
-// -- so the set is a parameter and the id arithmetic is written once, here.
+// The explicit recurrence barrier map, currently used by MP32. MP31 owns
+// its MUTLASS multibar pipeline layout in the recurrence collective.
 //
 // A staged ring owns a full and an empty barrier of `TmeStages` ids each, and an
 // unused barrier keeps its id reserved, so that an id never moves with a feature
@@ -64,8 +49,7 @@ struct RecurrenceBarriers {
   static constexpr int DecayedFree   = DecayedReady + TmeStages;
   static constexpr int RestoredReady = DecayedFree + TmeStages;
   static constexpr int RestoredFree  = RestoredReady + TmeStages;
-  // MP31's alone.  -1 rather than a live id, so that using it on an architecture
-  // without the ring is a wrong answer instead of silently aliasing inverse/P.
+  // An absent V ring uses -1 instead of silently aliasing inverse/P.
   static constexpr int VReady    = HasVRing ? RestoredFree + TmeStages : -1;
   static constexpr int VFree     = HasVRing ? VReady + TmeStages : -1;
   static constexpr int InvPReady = (HasVRing ? VFree : RestoredFree) + TmeStages;
@@ -180,10 +164,17 @@ MUTLASS_DEVICE static void expect_tx_warp(int id, uint32_t bytes) {
 }
 
 MUTLASS_DEVICE static void wait_warp(int id, int phase) {
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 320)
+  // All lanes wait on the same phase.  The barrier wait itself provides the
+  // ordering, so a lane-0 wait plus a warp rendezvous only adds an avoidable
+  // second synchronization on every ring handoff.
+  named_barrier_wait(id, uint32_t(phase) & 1u);
+#else
   if ((int(threadIdx.x) & 31) == 0) {
     named_barrier_wait(id, uint32_t(phase) & 1u);
   }
   __syncwarp();
+#endif
 }
 
 // A squad-local rendezvous, shared by both consumer roles: every one of the

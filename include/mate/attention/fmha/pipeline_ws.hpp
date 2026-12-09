@@ -110,10 +110,10 @@ struct Mp31PipelineStateWarpSpecialized {
   MUTLASS_DEVICE
   Mp31PipelineStateWarpSpecialized& advance(uint32_t num_iterations) {
     if constexpr (Stages > 0) {
-      while (num_iterations != 0) {
-        ++*this;
-        --num_iterations;
-      }
+      uint64_t const next_barrier = uint64_t(barrier_index_) + num_iterations;
+      stage_index_                = (uint32_t(stage_index_) + num_iterations % Stages) % Stages;
+      barrier_index_              = next_barrier % BarrierRingSize;
+      phase_ ^= (next_barrier / BarrierRingSize) & 1u;
     }
     return *this;
   }

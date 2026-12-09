@@ -70,6 +70,42 @@ struct CollectiveLowerTriangularInverseNxN {
   static_assert(Block <= mutlass::NumThreadsPerWarp);
   static_assert(Block % VecSize == 0);
 
+  template <class TensorMatrix>
+  MUTLASS_DEVICE static void solve_column(TensorMatrix const& matrix, int col, float* solution) {
+    MUTE_UNROLL
+    for (int row = 0; row < Block; ++row) {
+      solution[row] = 0.0f;
+    }
+
+    MUTE_UNROLL
+    for (int row = 0; row < Block; ++row) {
+      float value = row == col ? -1.0f : 0.0f;
+
+      MUTE_UNROLL
+      for (int k = 0; k < row; k += VecSize) {
+        float4 coeffs = simd::load_float4(&matrix(row, k));
+        float4 sol    = *reinterpret_cast<float4 const*>(solution + k);
+        simd::dot4(coeffs, sol, value);
+      }
+
+      solution[row] = -matrix(row, row) * value;
+    }
+  }
+
+  MUTLASS_DEVICE void solve_columns(SharedStorage& shared_storage, float beta_lane, int local_tid) const {
+    auto matrix = make_tensor(make_smem_ptr(shared_storage.matrix), SmemLayout{});
+    if (local_tid < Block) {
+      matrix(local_tid, local_tid) = beta_lane;
+    }
+    __syncwarp();
+
+    if (local_tid < Block) {
+      int    col  = local_tid;
+      float* tile = shared_storage.solution + col * SolutionStride;
+      solve_column(matrix, col, tile);
+    }
+  }
+
   // Forward substitution of one column: solution[row] = -sum_{k<row} A[row][k] *
   // solution[k], seeded with -beta at the diagonal and zero above it.  solution
   // is the column's row of the tile, so every access below is an immediate

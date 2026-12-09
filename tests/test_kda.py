@@ -8,10 +8,196 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from mate.jit.kda_ops import KDA_PREFILL_CHUNK_SIZE
+from mate.kda import chunk_kda
 from mate.testing import repeat_check
 
 CHUNK_SIZE = 32
 HEAD_SIZE = 128
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("mode", ["dense", "zeros", "pool", "packed"])
+def test_kda_prefill_fp32_state_roundtrip(dtype, mode):
+    device = _get_runtime_device()
+    heads, dim = 2, HEAD_SIZE
+    batch, tokens, sequences = 2, 17, 2
+    cu_seqlens = None
+    if mode == "packed":
+        batch, tokens, sequences = 1, 51, 4
+        cu_seqlens = torch.tensor([0, 0, 1, 18, 51], device=device, dtype=torch.int32)
+    q = torch.zeros((batch, tokens, 1, dim), device=device, dtype=dtype)
+    v = torch.zeros((batch, tokens, heads, dim), device=device, dtype=dtype)
+    beta = torch.zeros((batch, tokens, heads), device=device, dtype=dtype)
+    pool_rows = 5 if mode == "pool" else sequences
+    state = (
+        torch.arange(pool_rows * heads * dim * dim, device=device, dtype=torch.float32)
+        .reshape(pool_rows, heads, dim, dim)
+        .remainder(997)
+        / 997
+        + 0.50031
+    )
+    expected = state.clone()
+    kwargs = dict(initial_state=state, cu_seqlens=cu_seqlens)
+    if mode == "pool":
+        kwargs["initial_state_indices"] = torch.tensor(
+            [3, 1], device=device, dtype=torch.int32
+        )
+    elif mode == "zeros":
+        kwargs["initial_state"] = None
+        kwargs["final_state"] = torch.full_like(state, float("nan"))
+        expected.zero_()
+    out, final = chunk_kda(
+        q,
+        q,
+        v,
+        torch.zeros_like(v),
+        beta,
+        output_final_state=True,
+        use_qk_l2norm_in_kernel=False,
+        **kwargs,
+    )
+    torch.testing.assert_close(out, torch.zeros_like(out), rtol=0, atol=0)
+    torch.testing.assert_close(final, expected, rtol=0, atol=0)
+    if mode == "pool":
+        assert final.data_ptr() == state.data_ptr()
+
+
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("export_chunk_states", [False, True])
+@pytest.mark.parametrize("length", [16384, 16385])
+def test_kda_prefill_preserves_small_decay(state_dtype, export_chunk_states, length):
+    """A near-one chunk decay must survive both workspace and state carry."""
+    heads, dim = 1, HEAD_SIZE
+    device = _get_runtime_device()
+    q = torch.zeros((1, length, heads, dim), device=device, dtype=torch.bfloat16)
+    k, v = torch.zeros_like(q), torch.zeros_like(q)
+    gate = torch.full_like(q, -(2**-15))
+    beta = torch.zeros((1, length, heads), device=device, dtype=q.dtype)
+    initial_state = torch.ones((1, heads, dim, dim), device=device, dtype=state_dtype)
+    chunk_states = None
+    use_cadence = export_chunk_states and state_dtype is torch.float32
+    if export_chunk_states and not use_cadence:
+        chunk_states = torch.empty(
+            (
+                (length + KDA_PREFILL_CHUNK_SIZE - 1) // KDA_PREFILL_CHUNK_SIZE,
+                heads,
+                dim,
+                dim,
+            ),
+            device=device,
+            dtype=q.dtype,
+        )
+
+    outputs = chunk_kda(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        initial_state=initial_state,
+        output_final_state=True,
+        chunk_states=chunk_states,
+        checkpoint_every_n_tokens=KDA_PREFILL_CHUNK_SIZE if use_cadence else 0,
+    )
+    out, final_state = outputs[:2]
+    if use_cadence:
+        chunk_states = outputs[2]
+    actual_gate = gate[0, 0, 0, 0].item()
+    expected = 2.0 ** (actual_gate * length)
+    torch.testing.assert_close(out, torch.zeros_like(out))
+    torch.testing.assert_close(
+        final_state.float(),
+        torch.full_like(final_state, expected, dtype=torch.float32),
+        atol=0,
+        rtol=4e-3 if state_dtype is torch.bfloat16 else 2e-4,
+    )
+    if chunk_states is not None:
+        last_snapshot = (length - 1) // KDA_PREFILL_CHUNK_SIZE
+        expected_snapshot = 2.0 ** (
+            actual_gate * last_snapshot * KDA_PREFILL_CHUNK_SIZE
+        )
+        torch.testing.assert_close(
+            chunk_states[last_snapshot].float(),
+            torch.full_like(
+                chunk_states[last_snapshot], expected_snapshot, dtype=torch.float32
+            ),
+            atol=0,
+            rtol=4e-3,
+        )
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_prefill_1m_updates_and_decay(checkpoint):
+    device = _get_runtime_device()
+    length, dim = 1_048_577, HEAD_SIZE
+    dtype = torch.bfloat16
+    state_dtype = dtype if checkpoint else torch.float32
+    q = torch.zeros((1, length, 1, dim), device=device, dtype=dtype)
+    q[..., 0] = 1
+    k = q.clone()
+    v = torch.zeros_like(q)
+    v[..., 0] = 1 / 64
+    gate_row = (
+        -torch.linspace(0.5, 1.5, dim, device=device, dtype=torch.float32) * 2**-20
+    )
+    gate_row[0] = 0
+    gate = gate_row.to(dtype).view(1, 1, 1, dim).expand_as(q).contiguous()
+    beta = torch.zeros((1, length, 1), device=device, dtype=dtype)
+    initial = torch.linspace(0.5, 1.5, dim, device=device, dtype=torch.float32)
+    initial = (
+        initial.view(1, 1, 1, dim).expand(1, 1, dim, dim).contiguous().to(state_dtype)
+    )
+    chunks = (length + KDA_PREFILL_CHUNK_SIZE - 1) // KDA_PREFILL_CHUNK_SIZE
+    snapshots = (
+        torch.empty((chunks, 1, dim, dim), device=device, dtype=dtype)
+        if checkpoint
+        else None
+    )
+    out, final = chunk_kda(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        initial_state=initial,
+        scale=1.0,
+        output_final_state=True,
+        chunk_states=snapshots,
+        use_qk_l2norm_in_kernel=False,
+    )
+    initial_cpu = initial.double().cpu()
+    gate_cpu = gate[0, 0, 0].double().cpu()
+    expected = initial_cpu * torch.exp2(gate_cpu * length)
+    # sigmoid(beta)=1/2 and k=e_0 contract the first key column toward v.
+    expected[..., 0] = 0
+    expected[..., 0, 0] = 1 / 64
+    torch.testing.assert_close(final.double().cpu(), expected, rtol=0.006, atol=1e-5)
+    torch.testing.assert_close(
+        final[..., 1:].double().cpu(),
+        expected[..., 1:],
+        rtol=0.004 if checkpoint else 2e-4,
+        atol=1e-7,
+    )
+    positions = torch.tensor(
+        [0, 15, 16, length // 2, length - 2, length - 1], device=device
+    )
+    sampled = out.index_select(1, positions).double().cpu()
+    residual = torch.exp2(-(positions.cpu().double() + 1)).view(1, -1, 1, 1)
+    target = initial_cpu[..., 0].reshape(1, 1, 1, dim) * residual
+    target[..., 0] += (1 - residual[..., 0]) / 64
+    torch.testing.assert_close(sampled, target, rtol=0.02, atol=2e-3)
+    if snapshots is not None:
+        for chunk in (0, chunks // 2, chunks - 1):
+            state = initial_cpu * torch.exp2(
+                gate_cpu * (chunk * KDA_PREFILL_CHUNK_SIZE)
+            )
+            if chunk:
+                state[..., 0] = 0
+                state[..., 0, 0] = 1 / 64
+            torch.testing.assert_close(
+                snapshots[chunk].double().cpu(), state[0], rtol=0.006, atol=1e-5
+            )
 
 
 @pytest.mark.parametrize(
