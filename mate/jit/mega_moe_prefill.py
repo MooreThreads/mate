@@ -219,7 +219,7 @@ def _stage1_kernel_name(
     use_situ_linear: bool,
 ) -> str:
     return _kernel_name(
-        f"mp{config.cc}_stage1_act{activation}_lin{int(use_situ_linear)}_{profile_mode}_v30_"
+        f"mp{config.cc}_stage1_act{activation}_lin{int(use_situ_linear)}_{profile_mode}_v31_"
         f"dual_sync_barrier_c{_num_owner_ctas(config)}w3",
         config,
     )
@@ -281,7 +281,7 @@ def gen_prefill_stage2_spec(
 ) -> JitSpec:
     kernel_config = _normalize_config(config)
     kernel_name = _kernel_name(
-        f"mp{kernel_config.cc}_stage2_remote_store_v3_dual_sync_barrier",
+        f"mp{kernel_config.cc}_stage2_remote_store_v4_cta_finish",
         kernel_config,
     )
     pool_tokens = _num_max_pool_tokens(kernel_config)
@@ -383,7 +383,7 @@ def get_prefill_stage2_module(
     kernel_config = _normalize_config(config)
     return (
         _kernel_name(
-            f"mp{kernel_config.cc}_stage2_remote_store_v3_dual_sync_barrier",
+            f"mp{kernel_config.cc}_stage2_remote_store_v4_cta_finish",
             kernel_config,
         ),
         _load_prefill_stage2_module(kernel_config),

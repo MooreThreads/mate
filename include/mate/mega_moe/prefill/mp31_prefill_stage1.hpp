@@ -456,10 +456,14 @@ __global__ __launch_bounds__(kNumThreads,
         // table with a single warp, using all 32 lanes to avoid serial HBM loads.
         if (dispatch_warp_idx == 0) {
           uint32_t pool_block_prefix = 0;
-          for (uint32_t expert_base = 0; expert_base < kNumExperts; expert_base += mutlass::NumThreadsPerWarp) {
+          for (uint32_t expert_base = 0; expert_base < kNumExpertsPerRank; expert_base += mutlass::NumThreadsPerWarp) {
             const uint32_t expert_idx = expert_base + lane_idx;
+            // Receive-count sums contain only this rank's experts. Keep all
+            // lanes in the scan, with zero counts in a partial final warp.
             const uint32_t expert_tokens =
-                static_cast<uint32_t>(ld_volatile_global(workspace.get_expert_recv_count_sum_ptr(expert_idx)));
+                expert_idx < kNumExpertsPerRank
+                    ? static_cast<uint32_t>(ld_volatile_global(workspace.get_expert_recv_count_sum_ptr(expert_idx)))
+                    : 0;
             const uint32_t expert_blocks = math::ceil_div(expert_tokens, kBlockM);
             uint32_t       inclusive     = expert_blocks;
 #pragma unroll
@@ -469,7 +473,9 @@ __global__ __launch_bounds__(kNumThreads,
                 inclusive += previous;
               }
             }
-            smem_expert_count[expert_idx] = pool_block_prefix + inclusive - expert_blocks;
+            if (expert_idx < kNumExpertsPerRank) {
+              smem_expert_count[expert_idx] = pool_block_prefix + inclusive - expert_blocks;
+            }
             pool_block_prefix += __shfl_sync(0xffffffffu, inclusive, mutlass::NumThreadsPerWarp - 1);
           }
           for (uint32_t local_expert_idx = lane_idx; local_expert_idx < kNumExpertsPerRank;
