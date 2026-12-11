@@ -10,6 +10,19 @@ namespace mate::attention::fmha {
 
 using namespace mute;
 
+// Return the exclusive query limit for a causal block anchored at query zero.
+// An optional suffix forms one more bidirectional block.
+static MUTLASS_DEVICE int block_causal_query_end(int                        query,
+                                                 int                        query_length,
+                                                 mutlass::FastDivmod const& blocks,
+                                                 int                        suffix_length) {
+  int const prefix = std::max(0, query_length - suffix_length);
+  if (query >= prefix) {
+    return query_length;
+  }
+  return std::min(prefix, (query / blocks.divisor + 1) * blocks.divisor);
+}
+
 template <class Threshold, class Source, class Reference>
 MUTE_HOST_DEVICE constexpr auto layout_separate(Threshold const& thr, Source const& src, Reference const& ref) {
   auto lt = filter(transform_layout(src, ref, [&](auto const& s, auto const& r) {
