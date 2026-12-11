@@ -1,0 +1,355 @@
+#include "raw_common.muh"
+
+namespace epilogue_arch {
+using namespace raw;
+
+using v4f_t  = float __attribute__((vector_size(16)));
+using v4bf_t = __bf16 __attribute__((vector_size(8)));
+
+__device__ __forceinline__ uint64_t f32x4_to_bf16x4_u64(int32_t a0, int32_t a1, int32_t a2, int32_t a3) {
+  v4f_t  vf = {__int_as_float(a0), __int_as_float(a1), __int_as_float(a2), __int_as_float(a3)};
+  v4bf_t vb = __builtin_convertvector(vf, v4bf_t);
+  return *reinterpret_cast<const uint64_t*>(&vb);
+}
+
+#define STORE_ROW128_NONE_BST4(epi_s, row, lc, acc, base_idx)                \
+  do {                                                                       \
+    uint16_t* _base = (epi_s) + (row) * 128 + (lc);                          \
+    _Pragma("unroll") for (int _g = 0; _g < 16; _g += 4) {                   \
+      uint64_t _p         = f32x4_to_bf16x4_u64((acc)[(base_idx) + _g + 0],  \
+                                        (acc)[(base_idx) + _g + 1],  \
+                                        (acc)[(base_idx) + _g + 2],  \
+                                        (acc)[(base_idx) + _g + 3]); \
+      _base[(_g + 0) * 8] = static_cast<uint16_t>(_p & 0xFFFFu);             \
+      _base[(_g + 1) * 8] = static_cast<uint16_t>((_p >> 16) & 0xFFFFu);     \
+      _base[(_g + 2) * 8] = static_cast<uint16_t>((_p >> 32) & 0xFFFFu);     \
+      _base[(_g + 3) * 8] = static_cast<uint16_t>((_p >> 48) & 0xFFFFu);     \
+    }                                                                        \
+  } while (0)
+
+template <bool MN_MAJOR, int32_t HINT, int32_t PREF>
+__device__ __forceinline__ void tme_load_256x32_p(
+    uint32_t bar_id, uint32_t smem_u32, const MUtensorDescriptor* desc, int32_t mn_off, int32_t k_off) {
+  uint64_t desc_u64 = reinterpret_cast<uint64_t>(desc);
+  if constexpr (!MN_MAJOR) {
+    __musa_tme_ld_tile_2d(bar_id,
+                          u32_to_smem_ptr(smem_u32),
+                          desc_u64,
+                          v2i32_t{32, 256},
+                          v2i32_t{k_off, mn_off},
+                          kSG_16,
+                          kSS_256,
+                          kSL_256,
+                          PREF,
+                          HINT,
+                          HINT,
+                          0);
+  } else {
+    __musa_tme_ld_tile_2d(bar_id,
+                          u32_to_smem_ptr(smem_u32 + 0u),
+                          desc_u64,
+                          v2i32_t{128, 32},
+                          v2i32_t{mn_off + 0, k_off},
+                          kSG_32,
+                          kSS_256,
+                          kSL_256,
+                          PREF,
+                          HINT,
+                          HINT,
+                          0);
+    __musa_tme_ld_tile_2d(bar_id,
+                          u32_to_smem_ptr(smem_u32 + 8192u),
+                          desc_u64,
+                          v2i32_t{128, 32},
+                          v2i32_t{mn_off + 128, k_off},
+                          kSG_32,
+                          kSS_256,
+                          kSL_256,
+                          PREF,
+                          HINT,
+                          HINT,
+                          0);
+  }
+}
+
+template <bool A_MN, bool B_MN, int GROUP, bool ALONG_N, int32_t HA, int32_t HB, int32_t PREF>
+__global__ void __launch_bounds__(640, 1)
+    gemm_ws_256x256x32_s4_tme_kernel(const __grid_constant__ MUtensorDescriptor desc_A,
+                                     const __grid_constant__ MUtensorDescriptor desc_B,
+                                     const __grid_constant__ MUtensorDescriptor desc_C,
+                                     int                                        M,
+                                     int                                        N,
+                                     int                                        K,
+                                     int                                        tiles_m,
+                                     int                                        tiles_n,
+                                     int                                        total_tiles) {
+  __musa_async_bar_record(17);
+  extern __shared__ __align__(256) uint8_t smem_ab[];
+  uint32_t                                 base_ab     = smem_to_u32(smem_ab);
+  constexpr uint32_t                       kStageBytes = 32768u;
+  constexpr uint32_t                       kEpiOffset  = 4u * kStageBytes;
+
+  int tid = threadIdx.x, warp_id = tid >> 5, squad_id = tid >> 7;
+  if (warp_id == 0) {
+#pragma unroll
+    for (int i = 1; i <= 4; ++i) __musa_async_init_arrival(i, 1, 0);
+#pragma unroll
+    for (int i = 5; i <= 8; ++i) __musa_async_init_arrival(i, 16, 0);
+#pragma unroll
+    for (int i = 9; i <= 16; ++i) __musa_async_init_arrival(i, 4, 0);
+  }
+  __syncthreads();
+
+  int k_tiles = (K + 31) >> 5;
+
+  if (squad_id == 4) {
+    if (warp_id == 16) {
+      int      ps  = 0;
+      uint32_t pph = 1;
+      for (int tile_idx = blockIdx.x; tile_idx < total_tiles; tile_idx += gridDim.x) {
+        int tm, tn;
+        decode_tile_swizzled<GROUP, ALONG_N>(tile_idx, tiles_m, tiles_n, tm, tn);
+        int mb = tm * 256, nb = tn * 256;
+#pragma unroll 1
+        for (int k = 0; k < k_tiles; ++k) {
+          uint32_t fbar = 1u + ps, ebar = 5u + ps, sbase = base_ab + ps * kStageBytes;
+          __musa_async_wait(ebar, pph);
+          __musa_async_add_trans(fbar, kStageBytes);
+          __musa_async_arrive_none_phaseid(fbar);
+          int koff = k * 32;
+          tme_load_256x32_p<A_MN, HA, PREF>(fbar, sbase + 0u, &desc_A, mb, koff);
+          tme_load_256x32_p<B_MN, HB, PREF>(fbar, sbase + 16384u, &desc_B, nb, koff);
+          ps = (ps + 1) & 3;
+          if (ps == 0) pph ^= 1u;
+        }
+      }
+    }
+  } else {
+    int                tid_s = tid & 127, warp_in_sq = tid_s >> 5;
+    int                sm = squad_id >> 1, sn = squad_id & 1;
+    constexpr uint32_t kLsA = A_MN ? 6u : 4u, kSgA = A_MN ? 2u : 1u;
+    constexpr uint32_t kLsB = B_MN ? 6u : 4u, kSgB = B_MN ? 2u : 1u;
+    constexpr int32_t  kTnspA = A_MN ? 1 : 0, kTnspBArg = B_MN ? 0 : 1;
+
+    int32_t dA0 = make_sqmma_desc_u32(base_ab + 0u * kStageBytes + sm * 8192u, kLsA, kSgA);
+    int32_t dB0 = make_sqmma_desc_u32(base_ab + 0u * kStageBytes + 16384u + sn * 8192u, kLsB, kSgB);
+    int32_t dA1 = make_sqmma_desc_u32(base_ab + 1u * kStageBytes + sm * 8192u, kLsA, kSgA);
+    int32_t dB1 = make_sqmma_desc_u32(base_ab + 1u * kStageBytes + 16384u + sn * 8192u, kLsB, kSgB);
+    int32_t dA2 = make_sqmma_desc_u32(base_ab + 2u * kStageBytes + sm * 8192u, kLsA, kSgA);
+    int32_t dB2 = make_sqmma_desc_u32(base_ab + 2u * kStageBytes + 16384u + sn * 8192u, kLsB, kSgB);
+    int32_t dA3 = make_sqmma_desc_u32(base_ab + 3u * kStageBytes + sm * 8192u, kLsA, kSgA);
+    int32_t dB3 = make_sqmma_desc_u32(base_ab + 3u * kStageBytes + 16384u + sn * 8192u, kLsB, kSgB);
+
+    uint32_t  msb = 9u + squad_id, nsb = 9u + ((squad_id + 1) & 3), sph = (squad_id == 0) ? 1u : 0u;
+    uint32_t  epi_bar = 13u + squad_id, epi_ph = 0;
+    uint32_t  epi_u32      = base_ab + kEpiOffset + uint32_t(squad_id) * 16384u;
+    uint16_t* epi_s        = reinterpret_cast<uint16_t*>(smem_ab + kEpiOffset + uint32_t(squad_id) * 16384u);
+    uint64_t  desc_C_u64   = reinterpret_cast<uint64_t>(&desc_C);
+    bool      has_prev_tme = false;
+    int       cs           = 0;
+    uint32_t  cph          = 0;
+
+    for (int tile_idx = blockIdx.x; tile_idx < total_tiles; tile_idx += gridDim.x) {
+      int32_t acc[128];
+
+      {
+        int      s  = cs;
+        uint32_t ph = cph;
+        cs          = (cs + 1) & 3;
+        if (cs == 0) cph ^= 1u;
+        __musa_async_wait(1u + s, ph);
+        __musa_async_wait(msb, sph);
+        sph ^= 1u;
+        int32_t a = (s == 0) ? dA0 : ((s == 1) ? dA1 : ((s == 2) ? dA2 : dA3));
+        int32_t b = (s == 0) ? dB0 : ((s == 1) ? dB1 : ((s == 2) ? dB2 : dB3));
+        __musa_sqmma_m128n128_mma(acc, &a, &b, acc, kTnspA, kTnspBArg, 0, 0, 0, 0, 32, 3);
+        __musa_async_arrive_none_phaseid(nsb);
+        __musa_sqmma_wait();
+        __musa_async_arrive_none_phaseid(5u + s);
+      }
+
+      int k = 1;
+      while (k < k_tiles && cs != 0) {
+        int      s  = cs;
+        uint32_t ph = cph;
+        cs          = (cs + 1) & 3;
+        if (cs == 0) cph ^= 1u;
+        __musa_async_wait(1u + s, ph);
+        __musa_async_wait(msb, sph);
+        sph ^= 1u;
+        int32_t a = (s == 1) ? dA1 : ((s == 2) ? dA2 : dA3);
+        int32_t b = (s == 1) ? dB1 : ((s == 2) ? dB2 : dB3);
+        __musa_sqmma_m128n128_mma(acc, &a, &b, acc, kTnspA, kTnspBArg, 0, 0, 1, 0, 32, 3);
+        __musa_async_arrive_none_phaseid(nsb);
+        __musa_sqmma_wait();
+        __musa_async_arrive_none_phaseid(5u + s);
+        ++k;
+      }
+
+#pragma unroll 1
+      for (; k + 3 < k_tiles; k += 4) {
+        uint32_t ph = cph;
+        cph ^= 1u;
+        __musa_async_wait(1u, ph);
+        __musa_async_wait(msb, sph);
+        sph ^= 1u;
+        __musa_sqmma_m128n128_mma(acc, &dA0, &dB0, acc, kTnspA, kTnspBArg, 0, 0, 1, 0, 32, 3);
+        __musa_tce_commit_group();
+        __musa_async_arrive_none_phaseid(nsb);
+
+        __musa_async_wait(2u, ph);
+        __musa_async_wait(msb, sph);
+        sph ^= 1u;
+        __musa_sqmma_m128n128_mma(acc, &dA1, &dB1, acc, kTnspA, kTnspBArg, 0, 0, 1, 0, 32, 3);
+        __musa_tce_commit_group();
+        __musa_async_arrive_none_phaseid(nsb);
+        __musa_tce_wait_group(1);
+        __musa_async_arrive_none_phaseid(5u);
+
+        __musa_async_wait(3u, ph);
+        __musa_async_wait(msb, sph);
+        sph ^= 1u;
+        __musa_sqmma_m128n128_mma(acc, &dA2, &dB2, acc, kTnspA, kTnspBArg, 0, 0, 1, 0, 32, 3);
+        __musa_tce_commit_group();
+        __musa_async_arrive_none_phaseid(nsb);
+        __musa_tce_wait_group(1);
+        __musa_async_arrive_none_phaseid(6u);
+
+        __musa_async_wait(4u, ph);
+        __musa_async_wait(msb, sph);
+        sph ^= 1u;
+        __musa_sqmma_m128n128_mma(acc, &dA3, &dB3, acc, kTnspA, kTnspBArg, 0, 0, 1, 0, 32, 3);
+        __musa_tce_commit_group();
+        __musa_async_arrive_none_phaseid(nsb);
+        __musa_tce_wait_group(1);
+        __musa_async_arrive_none_phaseid(7u);
+
+        __musa_tce_wait_group(0);
+        __musa_async_arrive_none_phaseid(8u);
+      }
+
+      while (k < k_tiles) {
+        int      s  = cs;
+        uint32_t ph = cph;
+        cs          = (cs + 1) & 3;
+        if (cs == 0) cph ^= 1u;
+        __musa_async_wait(1u + s, ph);
+        __musa_async_wait(msb, sph);
+        sph ^= 1u;
+        int32_t a = (s == 0) ? dA0 : ((s == 1) ? dA1 : dA2);
+        int32_t b = (s == 0) ? dB0 : ((s == 1) ? dB1 : dB2);
+        __musa_sqmma_m128n128_mma(acc, &a, &b, acc, kTnspA, kTnspBArg, 0, 0, 1, 0, 32, 3);
+        __musa_async_arrive_none_phaseid(nsb);
+        __musa_sqmma_wait();
+        __musa_async_arrive_none_phaseid(5u + s);
+        ++k;
+      }
+
+      int tm, tn;
+      decode_tile_swizzled<GROUP, ALONG_N>(tile_idx, tiles_m, tiles_n, tm, tn);
+      int sm_base = tm * 256 + sm * 128, sn_base = tn * 256 + sn * 128;
+      int lr = tid_s >> 3, lc = tid_s & 7;
+
+      if (has_prev_tme) {
+        if (warp_in_sq == 0) __musa_tme_store_read_wait();
+        __musa_async_arrive_none_phaseid(epi_bar);
+        __musa_async_wait(epi_bar, epi_ph);
+        epi_ph ^= 1u;
+      }
+#pragma unroll
+      for (int m16 = 0; m16 < 4; ++m16) STORE_ROW128_NONE_BST4(epi_s, m16 * 16 + lr, lc, acc, m16 * 16);
+      __threadfence_block();
+      __musa_async_arrive_none_phaseid(epi_bar);
+      __musa_async_wait(epi_bar, epi_ph);
+      epi_ph ^= 1u;
+      if (warp_in_sq == 0) {
+        __musa_tme_st_2d(u32_to_smem_ptr(epi_u32),
+                         desc_C_u64,
+                         v2i32_t{128, 64},
+                         v2i32_t{sn_base, sm_base},
+                         0,
+                         0,
+                         0,
+                         kHINT_ONCE,
+                         kHINT_ONCE,
+                         0);
+        __musa_tme_store_commit();
+        __musa_tme_store_read_wait();
+      }
+      __musa_async_arrive_none_phaseid(epi_bar);
+      __musa_async_wait(epi_bar, epi_ph);
+      epi_ph ^= 1u;
+
+#pragma unroll
+      for (int m16 = 4; m16 < 8; ++m16) STORE_ROW128_NONE_BST4(epi_s, (m16 - 4) * 16 + lr, lc, acc, m16 * 16);
+      __threadfence_block();
+      __musa_async_arrive_none_phaseid(epi_bar);
+      __musa_async_wait(epi_bar, epi_ph);
+      epi_ph ^= 1u;
+      if (warp_in_sq == 0) {
+        __musa_tme_st_2d(u32_to_smem_ptr(epi_u32),
+                         desc_C_u64,
+                         v2i32_t{128, 64},
+                         v2i32_t{sn_base, sm_base + 64},
+                         0,
+                         0,
+                         0,
+                         kHINT_ONCE,
+                         kHINT_ONCE,
+                         0);
+        __musa_tme_store_commit();
+      }
+      has_prev_tme = true;
+    }
+  }
+}
+
+template <bool A_MN, bool B_MN, int GROUP, bool ALONG_N, int32_t HA, int32_t HB, int32_t PREF>
+static int launch_256x256x32_s4_impl(const void* A, const void* B, void* C, int M, int N, int K, musaStream_t st) {
+  static bool init = false;
+  auto*       fn   = gemm_ws_256x256x32_s4_tme_kernel<A_MN, B_MN, GROUP, ALONG_N, HA, HB, PREF>;
+  if (!init) {
+    musaFuncSetAttribute(fn, musaFuncAttributeMaxDynamicSharedMemorySize, 196608);
+    musaFuncSetAttribute(fn, musaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)musaGetLastError();
+    init = true;
+  }
+  MUtensorDescriptor dA, dB, dC;
+  uint64_t           a0 = A_MN ? uint64_t(M) : uint64_t(K), a1 = A_MN ? uint64_t(K) : uint64_t(M);
+  uint64_t           b0 = B_MN ? uint64_t(N) : uint64_t(K), b1 = B_MN ? uint64_t(K) : uint64_t(N);
+  if (encode_2d_bf16_desc(&dA, A, a0, a1)) return -1;
+  if (encode_2d_bf16_desc(&dB, B, b0, b1)) return -1;
+  if (encode_2d_bf16_desc(&dC, C, uint64_t(N), uint64_t(M))) return -1;
+  int tm = (M + 255) >> 8, tn = (N + 255) >> 8, tot = tm * tn;
+  fn<<<(tot < 60 ? tot : 60), 640, 196608, st>>>(dA, dB, dC, M, N, K, tm, tn, tot);
+  return musaGetLastError() == musaSuccess ? 0 : -2;
+}
+
+}  // namespace epilogue_arch
+
+extern "C" int epilogue_256x256x32_s4_g4m_pf64(
+    const void* A, const void* B, void* C, int M, int N, int K, int layout, void* stream) {
+  auto st = reinterpret_cast<musaStream_t>(stream);
+  if (layout == 0)
+    return epilogue_arch::launch_256x256x32_s4_impl<false, false, 4, false, 1, 1, 64>(A, B, C, M, N, K, st);
+  if (layout == 1)
+    return epilogue_arch::launch_256x256x32_s4_impl<false, true, 4, false, 1, 1, 64>(A, B, C, M, N, K, st);
+  return epilogue_arch::launch_256x256x32_s4_impl<true, true, 4, false, 1, 1, 64>(A, B, C, M, N, K, st);
+}
+
+extern "C" int epilogue_256x256x32_s4_g4n_pf64(
+    const void* A, const void* B, void* C, int M, int N, int K, int layout, void* stream) {
+  auto st = reinterpret_cast<musaStream_t>(stream);
+  if (layout == 0)
+    return epilogue_arch::launch_256x256x32_s4_impl<false, false, 4, true, 1, 1, 64>(A, B, C, M, N, K, st);
+  if (layout == 1)
+    return epilogue_arch::launch_256x256x32_s4_impl<false, true, 4, true, 1, 1, 64>(A, B, C, M, N, K, st);
+  return epilogue_arch::launch_256x256x32_s4_impl<true, true, 4, true, 1, 1, 64>(A, B, C, M, N, K, st);
+}
+
+#ifdef STANDALONE_MAIN
+extern "C" int bf16_gemm_launch(const void* A, const void* B, void* C, int M, int N, int K, int layout, void* stream) {
+  if (layout == 0 && M >= 2 * N) return epilogue_256x256x32_s4_g4n_pf64(A, B, C, M, N, K, layout, stream);
+  return epilogue_256x256x32_s4_g4m_pf64(A, B, C, M, N, K, layout, stream);
+}
+#endif

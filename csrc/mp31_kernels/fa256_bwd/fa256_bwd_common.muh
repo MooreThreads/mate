@@ -1,0 +1,484 @@
+#pragma once
+// =============================================================================
+// Pure MUSA C++ FlashAttention Backward (D=256) Common Primitives for MP31
+// MTT S5000 (mp_31), mcc 5.2.0 + MUTLASS/MuTe TME & SQMMA
+// ZERO TileLang / Triton / MATE runtime dependency.
+// =============================================================================
+
+// clang-format off
+#include <musa.h>
+#include <musa_runtime.h>
+#include <musa_fp16.h>
+#include <musa_bf16.h>
+#include <mutlass/mutlass.h>
+#include <mutlass/fast_math.h>
+#include <mutlass/numeric_conversion.h>
+#include <mute/arch/copy_mp31_tme.hpp>
+#include <mute/tensor.hpp>
+#include <mute/arch/simd_mp31.hpp>
+#include <mutlass/arch/barrier.hpp>
+#include <mutlass/kernel_hardware_info.hpp>
+#include <mutlass/gemm/collective/collective_builder.hpp>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <mutex>
+#include <type_traits>
+// clang-format on
+
+#if (defined(__MUSA_ARCH__) && (__MUSA_ARCH__ == 310))
+#define FA256_MP31_ENABLED
+#endif
+
+namespace fa256_mp31 {
+
+using namespace mute;
+
+constexpr float kLog2e = 1.44269504088896340736f;
+constexpr float kLn2   = 0.69314718055994530942f;
+
+// MP31 SQMMA warp-squad synchronization
+template <int N = 0>
+MUTE_HOST_DEVICE void warpsquad_wait() {
+#if defined(FA256_MP31_ENABLED)
+  static_assert(N <= 2);
+  __musa_tce_wait_group(N);
+#endif
+}
+
+MUTE_HOST_DEVICE void warpsquad_commit_batch() {
+#if defined(FA256_MP31_ENABLED)
+  __musa_tce_commit_group();
+#endif
+}
+
+MUTLASS_DEVICE void mp31_lma_wait() {
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 310)
+  __musa_lma_wait();
+#else
+  __threadfence_block();
+#endif
+}
+
+template <class Threshold, class Source, class Reference>
+MUTE_HOST_DEVICE constexpr auto layout_separate(Threshold const& thr, Source const& src, Reference const& ref) {
+  auto lt = filter(transform_layout(src, ref, [&](auto const& s, auto const& r) {
+    if constexpr (decltype(r < thr)::value) {
+      return s;
+    } else {
+      return make_layout(_1{}, _0{});
+    }
+  }));
+  auto ge = filter(transform_layout(src, ref, [&](auto const& s, auto const& r) {
+    if constexpr (decltype(r >= thr)::value) {
+      return s;
+    } else {
+      return make_layout(_1{}, _0{});
+    }
+  }));
+  return make_tuple(lt, ge);
+}
+
+template <class TiledMma, class Acc>
+MUTE_HOST_DEVICE constexpr auto layout_acc_mn(TiledMma const& tiled_mma, Acc const& acc) {
+  auto [V_M, V_N] =
+      layout_separate(get<0>(typename TiledMma::Shape_MNK{}), get<0>(acc), stride<1>(typename TiledMma::LayoutC_TV{}));
+  return make_layout(make_layout(V_M, get<1>(acc)), make_layout(V_N, get<2>(acc)));
+}
+
+// Burst-4 MP31 SIMD helpers
+MUTLASS_DEVICE float4 b4_fma_svv(float s, float4 a, float4 b) {
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 310)
+  return ::fma(s, a, b);
+#else
+  return make_float4(fmaf(s, a.x, b.x), fmaf(s, a.y, b.y), fmaf(s, a.z, b.z), fmaf(s, a.w, b.w));
+#endif
+}
+
+MUTLASS_DEVICE float4 b4_mul_vv(float4 a, float4 b) {
+#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 310)
+  return ::mul(a, b);
+#else
+  return make_float4(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w);
+#endif
+}
+
+template <class Element>
+MUTLASS_DEVICE uint4 pack8_direct_u4(float4 lo, float4 hi) {
+  uint4 out;
+  if constexpr (std::is_same_v<Element, mutlass::bfloat16_t>) {
+    auto v0 = __float42bfloat164_rn(lo);
+    auto v1 = __float42bfloat164_rn(hi);
+    __builtin_memcpy(&out.x, &v0, 8);
+    __builtin_memcpy(&out.z, &v1, 8);
+  } else {
+    auto v0 = __float42half4_rn(lo);
+    auto v1 = __float42half4_rn(hi);
+    __builtin_memcpy(&out.x, &v0, 8);
+    __builtin_memcpy(&out.z, &v1, 8);
+  }
+  return out;
+}
+
+template <class Element>
+MUTLASS_DEVICE Element f32_to_elem(float a) {
+  if constexpr (std::is_same_v<Element, mutlass::bfloat16_t>) {
+    __mt_bfloat16 v = __float2bfloat16_rn(a);
+    Element       out;
+    __builtin_memcpy(&out, &v, 2);
+    return out;
+  } else {
+    __half  v = __float2half_rn(a);
+    Element out;
+    __builtin_memcpy(&out, &v, 2);
+    return out;
+  }
+}
+
+template <MP31::SQMMA::SwizzleGranularityType SG, MP31::SQMMA::LeadingStrideType LS>
+MUTLASS_DEVICE int32_t make_sqmma_desc_i32(void const* smem_ptr) {
+  MP31::SQMMA::SqmmaDescriptor d;
+  d.bitfield.start_address_            = cast_smem_ptr_to_uint(smem_ptr);
+  d.bitfield.leading_stride_type_      = static_cast<uint8_t>(LS);
+  d.bitfield.swizzle_granularity_type_ = static_cast<uint8_t>(SG);
+  return d.desc_;
+}
+
+MUTLASS_DEVICE auto wrap_sqmma_desc(int32_t desc) {
+  return make_tensor(MP31::SQMMA::DescriptorIterator{MP31::SQMMA::SqmmaDescriptor{uint32_t(desc)}},
+                     Layout<Shape<_1, _1, _1>, Stride<_0, _0, _0>>{});
+}
+
+template <class Element>
+MUTLASS_DEVICE void atomic_add_packed_pair(uint32_t* addr, float a, float b) {
+#if defined(FA256_MP31_ENABLED)
+  float fval;
+  if constexpr (std::is_same_v<Element, mutlass::bfloat16_t>) {
+    __mt_bfloat162 const v = __float22bfloat162_rn(make_float2(a, b));
+    __builtin_memcpy(&fval, &v, 4);
+    __musa_atomic_add_bf32(reinterpret_cast<float*>(addr), fval);
+  } else {
+    __half2 const v = __float22half2_rn(make_float2(a, b));
+    __builtin_memcpy(&fval, &v, 4);
+    __musa_atomic_add_hf32(reinterpret_cast<float*>(addr), fval);
+  }
+#else
+  (void)addr;
+  (void)a;
+  (void)b;
+#endif
+}
+
+template <class Element>
+static inline MUresult make_tme_3d_bhsd(MUtensorDescriptor* desc, Element const* ptr, int32_t B_H, int32_t S) {
+  constexpr int32_t                    D       = 256;
+  constexpr MUtensorDescriptorDataType dtype   = std::is_same_v<Element, mutlass::bfloat16_t>
+                                                     ? MU_TENSOR_DESCRIPTOR_DATA_TYPE_BFLOAT16
+                                                     : MU_TENSOR_DESCRIPTOR_DATA_TYPE_FLOAT16;
+  uint64_t                             dims[3] = {uint64_t(D), uint64_t(S), uint64_t(B_H)};
+  uint64_t strides[2] = {uint64_t(D) * sizeof(Element), uint64_t(S) * uint64_t(D) * sizeof(Element)};
+  return muTensorDescriptorEncode(desc,
+                                  dtype,
+                                  3,
+                                  const_cast<void*>(reinterpret_cast<void const*>(ptr)),
+                                  dims,
+                                  strides,
+                                  MU_TENSOR_DESCRIPTOR_INTERLEAVE_NONE,
+                                  0ULL);
+}
+
+// Batched 3D TME for fixed BSHD [B, S, H, 256]:
+// dims = {H*256, S, B}, crd = (h*256 + d_off, tok, b) -> HW auto-zero-pads at S per batch!
+template <class Element>
+static inline MUresult make_tme_3d_bshd_batched(
+    MUtensorDescriptor* desc, Element const* ptr, int32_t B, int32_t S, int32_t H) {
+  constexpr MUtensorDescriptorDataType dtype     = std::is_same_v<Element, mutlass::bfloat16_t>
+                                                       ? MU_TENSOR_DESCRIPTOR_DATA_TYPE_BFLOAT16
+                                                       : MU_TENSOR_DESCRIPTOR_DATA_TYPE_FLOAT16;
+  uint64_t const                       row_elems = uint64_t(H) * 256ULL;
+  uint64_t                             dims[3]   = {row_elems, uint64_t(S), uint64_t(B)};
+  uint64_t strides[2] = {row_elems * sizeof(Element), uint64_t(S) * row_elems * sizeof(Element)};
+  return muTensorDescriptorEncode(desc,
+                                  dtype,
+                                  3,
+                                  const_cast<void*>(reinterpret_cast<void const*>(ptr)),
+                                  dims,
+                                  strides,
+                                  MU_TENSOR_DESCRIPTOR_INTERLEAVE_NONE,
+                                  0ULL);
+}
+
+// 2D-flattened 3D TME for packed Varlen [total_tok, H, 256]:
+// dims = {H*256, total_tok, 1}, crd = (h*256 + d_off, seq_off + tok, 0).
+template <class Element>
+static inline MUresult make_tme_3d_varlen(MUtensorDescriptor* desc, Element const* ptr, int64_t total_tok, int32_t H) {
+  constexpr MUtensorDescriptorDataType dtype     = std::is_same_v<Element, mutlass::bfloat16_t>
+                                                       ? MU_TENSOR_DESCRIPTOR_DATA_TYPE_BFLOAT16
+                                                       : MU_TENSOR_DESCRIPTOR_DATA_TYPE_FLOAT16;
+  uint64_t const                       row_elems = uint64_t(H) * 256ULL;
+  uint64_t                             dims[3]   = {row_elems, uint64_t(total_tok), 1ULL};
+  uint64_t strides[2] = {row_elems * sizeof(Element), uint64_t(total_tok) * row_elems * sizeof(Element)};
+  return muTensorDescriptorEncode(desc,
+                                  dtype,
+                                  3,
+                                  const_cast<void*>(reinterpret_cast<void const*>(ptr)),
+                                  dims,
+                                  strides,
+                                  MU_TENSOR_DESCRIPTOR_INTERLEAVE_NONE,
+                                  0ULL);
+}
+
+// =============================================================================
+// Fused preprocess kernel: BHSD & BSHD & Varlen -> internal BHSD delta_s & lse_log2
+//   - Fixed BHSD: O, dO [B, H, S, 256]; lse [B, H, S]
+//   - Fixed BSHD: O, dO [B, S, H, 256]; lse [B, H, S]
+//   - Varlen    : O, dO [T, H, 256] (pass B=1, S=T); lse with explicit (lse_stride_h, lse_stride_s)
+// =============================================================================
+template <class Element, bool IsBSHD>
+__global__ void __launch_bounds__(256) preprocess_delta_lse_layout_kernel(Element const* __restrict__ ptr_o,
+                                                                          Element const* __restrict__ ptr_do,
+                                                                          float const* __restrict__ ptr_lse,
+                                                                          float* __restrict__ ptr_delta_s,
+                                                                          float* __restrict__ ptr_lse_log2,
+                                                                          int32_t B,
+                                                                          int32_t H,
+                                                                          int32_t S,
+                                                                          int64_t lse_stride_b,
+                                                                          int64_t lse_stride_h,
+                                                                          int64_t lse_stride_s,
+                                                                          float   softmax_scale) {
+  int32_t const w    = threadIdx.x >> 5;
+  int32_t const lane = threadIdx.x & 31;
+  int32_t const s    = int32_t(blockIdx.x) * 8 + w;
+  int32_t const bh   = int32_t(blockIdx.y);
+  if (s >= S) return;
+
+  int32_t const b       = bh / H;
+  int32_t const h       = bh - b * H;
+  int64_t const out_row = int64_t(bh) * S + s;
+
+  int64_t in_row;
+  if constexpr (IsBSHD) {
+    in_row = (int64_t(b) * S + s) * H + h;
+  } else {
+    in_row = out_row;
+  }
+
+  uint4 const ou  = reinterpret_cast<uint4 const*>(ptr_o)[in_row * 32 + lane];
+  uint4 const dou = reinterpret_cast<uint4 const*>(ptr_do)[in_row * 32 + lane];
+
+  mutlass::NumericArrayConverter<float, Element, 8> to_f32;
+  auto of  = to_f32(*reinterpret_cast<mutlass::Array<Element, 8> const*>(&ou));
+  auto dof = to_f32(*reinterpret_cast<mutlass::Array<Element, 8> const*>(&dou));
+
+  float acc = 0.0f;
+  MUTLASS_PRAGMA_UNROLL
+  for (int i = 0; i < 8; ++i) acc = fmaf(of[i], dof[i], acc);
+  MUTLASS_PRAGMA_UNROLL
+  for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+
+  if (lane == 0) {
+    ptr_delta_s[out_row]  = acc * softmax_scale;
+    float const lse       = ptr_lse[int64_t(b) * lse_stride_b + int64_t(h) * lse_stride_h + int64_t(s) * lse_stride_s];
+    ptr_lse_log2[out_row] = isfinite(lse) ? (lse * kLog2e) : 1e30f;
+  }
+}
+
+// =============================================================================
+// Finalize dQ (packed 2xBF16/FP16 atomic buffer in internal BHSD) & zero buffer
+// Handles BHSD, BSHD, AND Varlen (B=1, S=total_q, IsBSHD=true)!
+// =============================================================================
+template <class Element, bool IsBSHD>
+__global__ void __launch_bounds__(256) finalize_and_zero_dq_packed_layout_kernel(float* __restrict__ ptr_dq_acc,
+                                                                                 Element* __restrict__ ptr_dq,
+                                                                                 int32_t H,
+                                                                                 int32_t S) {
+  __shared__ Element s_row[8][256];
+
+  int32_t const w    = threadIdx.x >> 5;
+  int32_t const lane = threadIdx.x & 31;
+  int32_t const s    = int32_t(blockIdx.x) * 8 + w;
+  int32_t const bh   = int32_t(blockIdx.y);
+
+  int64_t const acc_row = int64_t(bh) * S + s;
+  if (s < S) {
+    uint4* const acc_u4 = reinterpret_cast<uint4*>(ptr_dq_acc) + acc_row * 32;
+    uint4 const  raw4   = acc_u4[lane];
+    __stcs(acc_u4 + lane, make_uint4(0u, 0u, 0u, 0u));
+
+    int32_t const half     = lane >> 4;
+    int32_t const ws       = (lane >> 3) & 1;
+    int32_t const m        = (lane >> 1) & 3;
+    int32_t const k0       = (lane & 1) * 4;
+    int32_t const col_base = half * 128 + ws * 64 + (2 * m) * 8 + k0;
+
+    uint32_t const u[4] = {raw4.x, raw4.y, raw4.z, raw4.w};
+    MUTLASS_PRAGMA_UNROLL
+    for (int j = 0; j < 4; ++j) {
+      uint16_t const lo16 = u[j] & 0xffffu;
+      uint16_t const hi16 = u[j] >> 16;
+      Element        e0, e1;
+      __builtin_memcpy(&e0, &lo16, 2);
+      __builtin_memcpy(&e1, &hi16, 2);
+      s_row[w][col_base + j]     = e0;
+      s_row[w][col_base + 8 + j] = e1;
+    }
+  }
+  __syncwarp();
+  if (s < S) {
+    int64_t out_row;
+    if constexpr (IsBSHD) {
+      int32_t const b = bh / H;
+      int32_t const h = bh - b * H;
+      out_row         = (int64_t(b) * S + s) * H + h;
+    } else {
+      out_row = acc_row;
+    }
+    uint4 const out4 = reinterpret_cast<uint4 const*>(s_row[w])[lane];
+    __stcs(reinterpret_cast<uint4*>(ptr_dq) + out_row * 32 + lane, out4);
+  }
+}
+
+// =============================================================================
+// Finalize dQ (exact FP32 atomic buffer in internal BHSD) & zero buffer
+// Handles BHSD, BSHD, AND Varlen (B=1, S=total_q, IsBSHD=true)!
+// =============================================================================
+template <class Element, bool IsBSHD>
+__global__ void __launch_bounds__(256) finalize_and_zero_dq_f32_layout_kernel(float* __restrict__ ptr_dq_acc,
+                                                                              Element* __restrict__ ptr_dq,
+                                                                              int32_t H,
+                                                                              int32_t S) {
+  int32_t const w    = threadIdx.x >> 5;
+  int32_t const lane = threadIdx.x & 31;
+  int32_t const s    = int32_t(blockIdx.x) * 8 + w;
+  int32_t const bh   = int32_t(blockIdx.y);
+  if (s >= S) return;
+
+  int64_t const acc_row = int64_t(bh) * S + s;
+  int64_t const vec_idx = acc_row * 32 + lane;
+  float4 const  lo      = reinterpret_cast<float4 const*>(ptr_dq_acc)[vec_idx * 2 + 0];
+  float4 const  hi      = reinterpret_cast<float4 const*>(ptr_dq_acc)[vec_idx * 2 + 1];
+  float4 const  z4      = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  __stcs(reinterpret_cast<float4*>(ptr_dq_acc) + vec_idx * 2 + 0, z4);
+  __stcs(reinterpret_cast<float4*>(ptr_dq_acc) + vec_idx * 2 + 1, z4);
+
+  int64_t out_row;
+  if constexpr (IsBSHD) {
+    int32_t const b = bh / H;
+    int32_t const h = bh - b * H;
+    out_row         = (int64_t(b) * S + s) * H + h;
+  } else {
+    out_row = acc_row;
+  }
+  __stcs(reinterpret_cast<uint4*>(ptr_dq) + out_row * 32 + lane, pack8_direct_u4<Element>(lo, hi));
+}
+
+// =============================================================================
+// Fast 2D-grid GQA dK/dV reduction (internal BHSD stage -> BHSD/BSHD/Varlen out)
+// =============================================================================
+template <class Element, bool IsBSHD>
+__global__ void __launch_bounds__(256) gqa_reduce_dkv_d256_layout_kernel(Element const* __restrict__ dk_q,
+                                                                         Element const* __restrict__ dv_q,
+                                                                         Element* __restrict__ dk_kv,
+                                                                         Element* __restrict__ dv_kv,
+                                                                         int32_t H_kv,
+                                                                         int32_t gqa_ratio,
+                                                                         int32_t S_kv) {
+  int32_t const w     = threadIdx.x >> 5;
+  int32_t const d32   = threadIdx.x & 31;
+  int32_t const s     = int32_t(blockIdx.x) * 8 + w;
+  int32_t const bh_kv = int32_t(blockIdx.y);
+  if (s >= S_kv) return;
+
+  mutlass::NumericArrayConverter<float, Element, 8> to_f32;
+  float                                             k_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  float                                             v_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+  int64_t const q_head0    = int64_t(bh_kv) * gqa_ratio;
+  int64_t const row_stride = int64_t(S_kv) * 32;
+  int64_t       q_off      = (q_head0 * S_kv + s) * 32 + d32;
+  for (int32_t g = 0; g < gqa_ratio; ++g) {
+    uint4 const ku = reinterpret_cast<uint4 const*>(dk_q)[q_off];
+    uint4 const vu = reinterpret_cast<uint4 const*>(dv_q)[q_off];
+    auto        kf = to_f32(*reinterpret_cast<mutlass::Array<Element, 8> const*>(&ku));
+    auto        vf = to_f32(*reinterpret_cast<mutlass::Array<Element, 8> const*>(&vu));
+    MUTLASS_PRAGMA_UNROLL
+    for (int j = 0; j < 8; ++j) {
+      k_acc[j] += kf[j];
+      v_acc[j] += vf[j];
+    }
+    q_off += row_stride;
+  }
+
+  int64_t out_row;
+  if constexpr (IsBSHD) {
+    int32_t const b = bh_kv / H_kv;
+    int32_t const h = bh_kv - b * H_kv;
+    out_row         = (int64_t(b) * S_kv + s) * H_kv + h;
+  } else {
+    out_row = int64_t(bh_kv) * S_kv + s;
+  }
+  int64_t const out_off = out_row * 32 + d32;
+  __stcs(reinterpret_cast<uint4*>(dk_kv) + out_off,
+         pack8_direct_u4<Element>(make_float4(k_acc[0], k_acc[1], k_acc[2], k_acc[3]),
+                                  make_float4(k_acc[4], k_acc[5], k_acc[6], k_acc[7])));
+  __stcs(reinterpret_cast<uint4*>(dv_kv) + out_off,
+         pack8_direct_u4<Element>(make_float4(v_acc[0], v_acc[1], v_acc[2], v_acc[3]),
+                                  make_float4(v_acc[4], v_acc[5], v_acc[6], v_acc[7])));
+}
+
+// =============================================================================
+// Shared Per-Device Scratch Workspace (cached across calls, zero malloc per iter)
+// =============================================================================
+struct Fa256Workspace {
+  float*  delta_s       = nullptr;
+  float*  lse_log2      = nullptr;
+  float*  dq_acc        = nullptr;
+  void*   dk_stage      = nullptr;
+  void*   dv_stage      = nullptr;
+  int64_t cap_q_rows    = 0;
+  int64_t cap_dq_floats = 0;
+  int64_t cap_kv_bytes  = 0;
+};
+
+static inline musaError_t ensure_fa256_workspace(
+    int dev, int64_t q_rows, int64_t dq_floats, int64_t kv_stage_bytes, musaStream_t stream, Fa256Workspace** out_ws) {
+  static Fa256Workspace       g_ws[16];
+  static std::mutex           g_ws_mu;
+  std::lock_guard<std::mutex> lk(g_ws_mu);
+  Fa256Workspace&             w = g_ws[dev & 15];
+  if (q_rows > w.cap_q_rows) {
+    if (w.delta_s) musaFree(w.delta_s);
+    if (w.lse_log2) musaFree(w.lse_log2);
+    int64_t const n = (q_rows > 65536) ? q_rows : 65536;
+    musaError_t   e = musaMalloc(&w.delta_s, n * sizeof(float));
+    if (e != musaSuccess) return e;
+    e = musaMalloc(&w.lse_log2, n * sizeof(float));
+    if (e != musaSuccess) return e;
+    w.cap_q_rows = n;
+  }
+  if (dq_floats > w.cap_dq_floats) {
+    if (w.dq_acc) musaFree(w.dq_acc);
+    int64_t const n = (dq_floats > 65536LL * 256) ? dq_floats : (65536LL * 256);
+    musaError_t   e = musaMalloc(&w.dq_acc, n * sizeof(float));
+    if (e != musaSuccess) return e;
+    e = musaMemsetAsync(w.dq_acc, 0, n * sizeof(float), stream);
+    if (e != musaSuccess) return e;
+    w.cap_dq_floats = n;
+  }
+  if (kv_stage_bytes > w.cap_kv_bytes) {
+    if (w.dk_stage) musaFree(w.dk_stage);
+    if (w.dv_stage) musaFree(w.dv_stage);
+    int64_t const nb = (kv_stage_bytes > 64LL * 1024 * 1024) ? kv_stage_bytes : (64LL * 1024 * 1024);
+    musaError_t   e  = musaMalloc(&w.dk_stage, nb);
+    if (e != musaSuccess) return e;
+    e = musaMalloc(&w.dv_stage, nb);
+    if (e != musaSuccess) return e;
+    w.cap_kv_bytes = nb;
+  }
+  *out_ws = &w;
+  return musaSuccess;
+}
+
+}  // namespace fa256_mp31

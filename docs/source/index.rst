@@ -83,6 +83,7 @@ comprehensive logging, and environment inspection tools.
    KDA <api/kda>
    MSA <api/msa>
    Mamba <api/mamba>
+   MP31 Custom Kernels <api/mp31_kernels>
 
 .. toctree::
    :maxdepth: 1
