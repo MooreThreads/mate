@@ -1,0 +1,243 @@
+#pragma once
+#include "raw_common.muh"
+
+namespace raw_ext {
+using namespace raw;
+
+constexpr int32_t kHINT_NONE    = 0;
+constexpr int32_t kHINT_PERSIST = 3;
+constexpr int32_t kSS_64        = 1;
+constexpr int32_t kSS_128       = 2;
+constexpr int32_t kSL_128       = 0;
+
+// Flexible 256x64 load with separate inner/outer L2 cache hints
+template <bool MN_MAJOR, int32_t HI, int32_t HO>
+__device__ __forceinline__ void tme_load_256x64_h(
+    uint32_t bar_id, uint32_t smem_u32, const MUtensorDescriptor* desc, int32_t mn_off, int32_t k_off) {
+  uint64_t desc_u64 = reinterpret_cast<uint64_t>(desc);
+  if constexpr (!MN_MAJOR) {
+    v2i32_t dim{64, 256}, crd{k_off, mn_off};
+    __musa_tme_ld_tile_2d(
+        bar_id, u32_to_smem_ptr(smem_u32), desc_u64, dim, crd, kSG_16, kSS_256, kSL_256, kPREF_128, HI, HO, 0);
+  } else {
+    v2i32_t dim{128, 64}, crd0{mn_off + 0, k_off}, crd1{mn_off + 128, k_off};
+    __musa_tme_ld_tile_2d(
+        bar_id, u32_to_smem_ptr(smem_u32 + 0u), desc_u64, dim, crd0, kSG_32, kSS_256, kSL_256, kPREF_128, HI, HO, 0);
+    __musa_tme_ld_tile_2d(bar_id,
+                          u32_to_smem_ptr(smem_u32 + 16384u),
+                          desc_u64,
+                          dim,
+                          crd1,
+                          kSG_32,
+                          kSS_256,
+                          kSL_256,
+                          kPREF_128,
+                          HI,
+                          HO,
+                          0);
+  }
+}
+
+template <bool MN_MAJOR, int32_t HI, int32_t HO>
+__device__ __forceinline__ void tme_load_384x64_h(
+    uint32_t bar_id, uint32_t smem_u32, const MUtensorDescriptor* desc, int32_t mn_off, int32_t k_off) {
+  uint64_t desc_u64 = reinterpret_cast<uint64_t>(desc);
+  if constexpr (!MN_MAJOR) {
+    v2i32_t dim0{64, 256}, crd0{k_off, mn_off};
+    v2i32_t dim1{64, 128}, crd1{k_off, mn_off + 256};
+    __musa_tme_ld_tile_2d(
+        bar_id, u32_to_smem_ptr(smem_u32 + 0u), desc_u64, dim0, crd0, kSG_16, kSS_256, kSL_256, kPREF_128, HI, HO, 0);
+    __musa_tme_ld_tile_2d(bar_id,
+                          u32_to_smem_ptr(smem_u32 + 32768u),
+                          desc_u64,
+                          dim1,
+                          crd1,
+                          kSG_16,
+                          kSS_256,
+                          kSL_256,
+                          kPREF_128,
+                          HI,
+                          HO,
+                          0);
+  } else {
+    v2i32_t dim{128, 64};
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+      v2i32_t crd{mn_off + i * 128, k_off};
+      __musa_tme_ld_tile_2d(bar_id,
+                            u32_to_smem_ptr(smem_u32 + uint32_t(i) * 16384u),
+                            desc_u64,
+                            dim,
+                            crd,
+                            kSG_32,
+                            kSS_256,
+                            kSL_256,
+                            kPREF_128,
+                            HI,
+                            HO,
+                            0);
+    }
+  }
+}
+
+template <bool MN_MAJOR, int32_t HI, int32_t HO>
+__device__ __forceinline__ void tme_load_192x64_h(
+    uint32_t bar_id, uint32_t smem_u32, const MUtensorDescriptor* desc, int32_t mn_off, int32_t k_off) {
+  uint64_t desc_u64 = reinterpret_cast<uint64_t>(desc);
+  if constexpr (!MN_MAJOR) {
+    v2i32_t dim{64, 192}, crd{k_off, mn_off};
+    __musa_tme_ld_tile_2d(
+        bar_id, u32_to_smem_ptr(smem_u32), desc_u64, dim, crd, kSG_16, kSS_256, kSL_256, kPREF_128, HI, HO, 0);
+  } else {
+    v2i32_t dim{64, 64};
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+      v2i32_t crd{mn_off + i * 64, k_off};
+      __musa_tme_ld_tile_2d(bar_id,
+                            u32_to_smem_ptr(smem_u32 + uint32_t(i) * 8192u),
+                            desc_u64,
+                            dim,
+                            crd,
+                            kSG_32,
+                            kSS_256,
+                            kSL_256,
+                            kPREF_128,
+                            HI,
+                            HO,
+                            0);
+    }
+  }
+}
+
+// BK = 32 (64B K-major row -> SG_16, SS_256, SL_256, SQMMA ls=B64(4))
+template <bool MN_MAJOR, int32_t HI, int32_t HO>
+__device__ __forceinline__ void tme_load_256x32_h(
+    uint32_t bar_id, uint32_t smem_u32, const MUtensorDescriptor* desc, int32_t mn_off, int32_t k_off) {
+  uint64_t desc_u64 = reinterpret_cast<uint64_t>(desc);
+  if constexpr (!MN_MAJOR) {
+    v2i32_t dim{32, 256}, crd{k_off, mn_off};
+    __musa_tme_ld_tile_2d(
+        bar_id, u32_to_smem_ptr(smem_u32), desc_u64, dim, crd, kSG_16, kSS_256, kSL_256, kPREF_128, HI, HO, 0);
+  } else {
+    v2i32_t dim{128, 32}, crd0{mn_off + 0, k_off}, crd1{mn_off + 128, k_off};
+    __musa_tme_ld_tile_2d(
+        bar_id, u32_to_smem_ptr(smem_u32 + 0u), desc_u64, dim, crd0, kSG_32, kSS_256, kSL_256, kPREF_128, HI, HO, 0);
+    __musa_tme_ld_tile_2d(
+        bar_id, u32_to_smem_ptr(smem_u32 + 8192u), desc_u64, dim, crd1, kSG_32, kSS_256, kSL_256, kPREF_128, HI, HO, 0);
+  }
+}
+
+template <bool MN_MAJOR, int32_t HI, int32_t HO>
+__device__ __forceinline__ void tme_load_384x32_h(
+    uint32_t bar_id, uint32_t smem_u32, const MUtensorDescriptor* desc, int32_t mn_off, int32_t k_off) {
+  uint64_t desc_u64 = reinterpret_cast<uint64_t>(desc);
+  if constexpr (!MN_MAJOR) {
+    v2i32_t dim0{32, 256}, crd0{k_off, mn_off};
+    v2i32_t dim1{32, 128}, crd1{k_off, mn_off + 256};
+    __musa_tme_ld_tile_2d(
+        bar_id, u32_to_smem_ptr(smem_u32 + 0u), desc_u64, dim0, crd0, kSG_16, kSS_256, kSL_256, kPREF_128, HI, HO, 0);
+    __musa_tme_ld_tile_2d(bar_id,
+                          u32_to_smem_ptr(smem_u32 + 16384u),
+                          desc_u64,
+                          dim1,
+                          crd1,
+                          kSG_16,
+                          kSS_256,
+                          kSL_256,
+                          kPREF_128,
+                          HI,
+                          HO,
+                          0);
+  } else {
+    v2i32_t dim{128, 32};
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+      v2i32_t crd{mn_off + i * 128, k_off};
+      __musa_tme_ld_tile_2d(bar_id,
+                            u32_to_smem_ptr(smem_u32 + uint32_t(i) * 8192u),
+                            desc_u64,
+                            dim,
+                            crd,
+                            kSG_32,
+                            kSS_256,
+                            kSL_256,
+                            kPREF_128,
+                            HI,
+                            HO,
+                            0);
+    }
+  }
+}
+
+template <bool MN_MAJOR, int32_t HI, int32_t HO>
+__device__ __forceinline__ void tme_load_320x32_h(
+    uint32_t bar_id, uint32_t smem_u32, const MUtensorDescriptor* desc, int32_t mn_off, int32_t k_off) {
+  uint64_t desc_u64 = reinterpret_cast<uint64_t>(desc);
+  if constexpr (!MN_MAJOR) {
+    v2i32_t dim0{32, 256}, crd0{k_off, mn_off};
+    v2i32_t dim1{32, 64}, crd1{k_off, mn_off + 256};
+    __musa_tme_ld_tile_2d(
+        bar_id, u32_to_smem_ptr(smem_u32 + 0u), desc_u64, dim0, crd0, kSG_16, kSS_256, kSL_256, kPREF_128, HI, HO, 0);
+    __musa_tme_ld_tile_2d(bar_id,
+                          u32_to_smem_ptr(smem_u32 + 16384u),
+                          desc_u64,
+                          dim1,
+                          crd1,
+                          kSG_16,
+                          kSS_256,
+                          kSL_256,
+                          kPREF_128,
+                          HI,
+                          HO,
+                          0);
+  } else {
+    v2i32_t dim{64, 32};
+#pragma unroll
+    for (int i = 0; i < 5; ++i) {
+      v2i32_t crd{mn_off + i * 64, k_off};
+      __musa_tme_ld_tile_2d(bar_id,
+                            u32_to_smem_ptr(smem_u32 + uint32_t(i) * 4096u),
+                            desc_u64,
+                            dim,
+                            crd,
+                            kSG_32,
+                            kSS_256,
+                            kSL_256,
+                            kPREF_128,
+                            HI,
+                            HO,
+                            0);
+    }
+  }
+}
+
+// Serpentine / Zig-Zag tile decoder (runtime group_size & mode for fast sweeps!)
+// mode: 0=Normal AlongM, 1=Serpentine AlongM, 2=Normal AlongN, 3=Serpentine AlongN
+__device__ __forceinline__ void decode_tile_flex(
+    int tile_idx, int tiles_m, int tiles_n, int group, int mode, int& tile_m, int& tile_n) {
+  bool along_n = (mode >= 2);
+  bool serp    = (mode & 1) != 0;
+  if (!along_n) {
+    int group_size = group * tiles_n;
+    int group_id   = tile_idx / group_size;
+    int first_m    = group_id * group;
+    int rem_m      = tiles_m - first_m;
+    int cur_g      = rem_m < group ? rem_m : group;
+    int in_group   = tile_idx - group_id * group_size;
+    tile_m         = first_m + (in_group % cur_g);
+    int tn_raw     = in_group / cur_g;
+    tile_n         = (serp && (group_id & 1)) ? (tiles_n - 1 - tn_raw) : tn_raw;
+  } else {
+    int group_size = group * tiles_m;
+    int group_id   = tile_idx / group_size;
+    int first_n    = group_id * group;
+    int rem_n      = tiles_n - first_n;
+    int cur_g      = rem_n < group ? rem_n : group;
+    int in_group   = tile_idx - group_id * group_size;
+    tile_n         = first_n + (in_group % cur_g);
+    int tm_raw     = in_group / cur_g;
+    tile_m         = (serp && (group_id & 1)) ? (tiles_m - 1 - tm_raw) : tm_raw;
+  }
+}
+
+}  // namespace raw_ext
