@@ -1117,7 +1117,9 @@ def flash_attn_with_kvcache(
           or ``(nheads, total_q)`` if cu_seqlens_q is not None
 
     """
-    if block_causal_size and isinstance(scheduler_metadata, tuple):
+    if (block_causal_size or block_causal_tail) and isinstance(
+        scheduler_metadata, tuple
+    ):
         raise ValueError("Block-causal attention requires internal scheduling")
     if return_max_logits and isinstance(scheduler_metadata, tuple):
         raise ValueError("max logits do not support MLA scheduler metadata")
