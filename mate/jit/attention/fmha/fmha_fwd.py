@@ -672,11 +672,29 @@ def _fmha_fwd(
     cp_tot_seqused_k: Optional[torch.Tensor] = None,
     only_qv: bool = False,
     return_max_logits: bool = False,
+    block_causal_size: int = 0,
+    block_causal_tail: int = 0,
 ):
     # Feature gates.
     assert not ((k_new is None) ^ (v_new is None)), (
         "k_new and v_new must be provided together"
     )
+    if block_causal_size < 0 or block_causal_tail < 0:
+        raise ValueError("Block-causal size and tail must be non-negative")
+    if block_causal_tail and not block_causal_size:
+        raise ValueError("A block-causal tail requires a positive block size")
+    if block_causal_size and (
+        attention_chunk
+        or window_size_left not in (None, -1)
+        or window_size_right not in (None, -1)
+        or cp_world_size != 1
+        or scheduler_metadata is not None
+        or k_new is not None
+    ):
+        raise ValueError(
+            "Block-causal attention requires an existing KV cache, no local window "
+            "or attention_chunk, and internal scheduling without context parallelism"
+        )
 
     # Canonicalize tensor layout before deriving runtime metadata.
     q, k, v = [maybe_contiguous(t) for t in (q, k, v)]
@@ -963,14 +981,21 @@ def _fmha_fwd(
         if fixed_seqlen and seqlen_q <= seqlen_k and attention_chunk >= seqlen_k:
             attention_chunk = 0
 
-    is_causal, is_local, window_size_left, window_size_right = _resolve_mask(
-        seqlen_q=seqlen_q,
-        seqlen_k=seqlen_k,
-        is_causal=is_causal,
-        window_size_left=window_size_left,
-        window_size_right=window_size_right,
-        attention_chunk=attention_chunk,
-    )
+    if block_causal_size:
+        # The causal + chunk specialization uses query-relative blocks and
+        # carries the optional tail length in the unused right-window slot.
+        is_causal, is_local = True, False
+        attention_chunk = block_causal_size
+        window_size_left, window_size_right = seqlen_k - 1, block_causal_tail
+    else:
+        is_causal, is_local, window_size_left, window_size_right = _resolve_mask(
+            seqlen_q=seqlen_q,
+            seqlen_k=seqlen_k,
+            is_causal=is_causal,
+            window_size_left=window_size_left,
+            window_size_right=window_size_right,
+            attention_chunk=attention_chunk,
+        )
     kernel_pack_gqa = pack_gqa
 
     # CP sanity checks

@@ -40,7 +40,12 @@ struct BlockInfo {
       int const tot_sk      = IsLocal ? static_cast<int>(seqlen_info.seqlen_k) : seqlen_info.tot_seqlen_k;
       int const n_idx       = static_cast<int>(m_idx_max) + tot_sk - static_cast<int>(seqlen_info.seqlen_q);
       int       n_token_max = n_idx + (IsLocal ? window_size_right : 0);
-      if constexpr (IsLocal && HasAttentionChunk) {
+      if constexpr (IsCausal && HasAttentionChunk) {
+        int const q_len = static_cast<int>(seqlen_info.seqlen_q);
+        n_token_max =
+            tot_sk - q_len +
+            block_causal_query_end(static_cast<int>(m_idx_max) - 1, q_len, attention_chunk_divmod, window_size_right);
+      } else if constexpr (IsLocal && HasAttentionChunk) {
         int const chunk       = attention_chunk_divmod.divisor;
         int const chunk_right = div_ceil(attention_chunk_divmod, n_idx) * chunk;
         n_token_max           = std::min(n_token_max, chunk_right);
@@ -126,7 +131,12 @@ struct BlockInfo {
     int const tot_sk      = IsLocal ? static_cast<int>(seqlen_info.seqlen_k) : seqlen_info.tot_seqlen_k;
     int       n_idx       = static_cast<int>(m_idx_min) + tot_sk - static_cast<int>(seqlen_info.seqlen_q);
     int       n_idx_right = !IsLocal ? n_idx : n_idx + window_size_right;
-    if constexpr (IsLocal && HasAttentionChunk) {
+    if constexpr (IsCausal && HasAttentionChunk) {
+      int const q_len = static_cast<int>(seqlen_info.seqlen_q);
+      n_idx_right =
+          tot_sk - q_len +
+          block_causal_query_end(static_cast<int>(m_idx_min), q_len, attention_chunk_divmod, window_size_right);
+    } else if constexpr (IsLocal && HasAttentionChunk) {
       int const chunk       = attention_chunk_divmod.divisor;
       int const chunk_right = div_ceil(attention_chunk_divmod, n_idx) * chunk;
       n_idx_right           = std::min(n_idx_right, chunk_right);

@@ -52,6 +52,7 @@ struct Mask {
   int                 local_limit_right_base;
   int                 sink_limit_base;
   mutlass::FastDivmod attention_chunk_divmod;
+  int                 block_causal_suffix;
 
   // CP fields, read from seqlen_info at construction time
   int thread_col_offset;
@@ -89,6 +90,7 @@ struct Mask {
 
     sink_limit_base        = sink_token_length;
     attention_chunk_divmod = attention_chunk_divmod_;
+    block_causal_suffix    = IsCausal && HasAttentionChunk ? window_size_right : 0;
 
     // CP: store fields from seqlen_info for use in apply()
     cp_world_size = seqlen_info.cp_world_size;
@@ -178,6 +180,11 @@ struct Mask {
           }
         } else {
           int causal_limit_col = causal_limit + row_idx;
+          if constexpr (HasAttentionChunk) {
+            causal_limit_col = causal_limit +
+                               block_causal_query_end(row_idx, seqlen_q, attention_chunk_divmod, block_causal_suffix) -
+                               1;
+          }
 
           if constexpr (IsSeqlenKMask) {
             causal_limit_col = std::min(causal_limit_col, seqlen_k_limit);

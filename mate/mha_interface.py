@@ -992,8 +992,15 @@ def flash_attn_with_kvcache(
     cp_tot_seqused_k: Optional[torch.Tensor] = None,
     only_qv: bool = False,
     return_max_logits: bool = False,
+    block_causal_size: int = 0,
+    block_causal_tail: int = 0,
 ):
     r"""FlashAttention3 compatible API: forward with kv cache
+
+    A positive ``block_causal_size`` lets each query attend to its entire
+    query-relative block and all preceding keys. The optional
+    ``block_causal_tail`` reserves the final query tokens as one separate block.
+    Use this mode with an existing KV cache and internal scheduling.
 
     Parameters
     ----------
@@ -1110,6 +1117,8 @@ def flash_attn_with_kvcache(
           or ``(nheads, total_q)`` if cu_seqlens_q is not None
 
     """
+    if block_causal_size and isinstance(scheduler_metadata, tuple):
+        raise ValueError("Block-causal attention requires internal scheduling")
     if return_max_logits and isinstance(scheduler_metadata, tuple):
         raise ValueError("max logits do not support MLA scheduler metadata")
     if only_qv:
@@ -1248,6 +1257,8 @@ def flash_attn_with_kvcache(
             cp_tot_seqused_k=cp_tot_seqused_k,
             only_qv=only_qv,
             return_max_logits=return_max_logits,
+            block_causal_size=block_causal_size,
+            block_causal_tail=block_causal_tail,
         )
 
     if return_max_logits:
