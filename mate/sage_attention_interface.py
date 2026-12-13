@@ -772,9 +772,10 @@ def sage_attn_quantized_varlen(
             return out, lse_ht
         return out
 
+    need_packed_lse = return_lse or (resolved_sink is not None)
     lse_ht_out = (
         torch.empty((nheads, total_q), dtype=torch.float32, device=q.device)
-        if return_lse
+        if need_packed_lse
         else None
     )
     q_tok_off = 0
@@ -782,6 +783,7 @@ def sage_attn_quantized_varlen(
     q_blk_off = 0
     k_blk_off = 0
     v_blk_off = 0
+    empty_kv_q_ranges: list[tuple[int, int]] = []
     for b_idx, (sq, sk) in enumerate(zip(q_lens, k_lens)):
         qb = (sq + 127) // 128
         kb_base = (sk + 127) // 128
@@ -798,12 +800,8 @@ def sage_attn_quantized_varlen(
         if sk == 0:
             out[q_tok_off : q_tok_off + sq].zero_()
             if lse_ht_out is not None:
-                val = (
-                    resolved_sink.unsqueeze(1).expand(nheads, sq)
-                    if resolved_sink is not None
-                    else float("-inf")
-                )
-                lse_ht_out[:, q_tok_off : q_tok_off + sq] = val
+                lse_ht_out[:, q_tok_off : q_tok_off + sq].fill_(float("-inf"))
+            empty_kv_q_ranges.append((q_tok_off, q_tok_off + sq))
             q_tok_off += sq
             q_blk_off += qb
             continue
@@ -850,8 +848,6 @@ def sage_attn_quantized_varlen(
             causal,
             quant_mode,
         )
-        if resolved_sink is not None:
-            _apply_sink_lse_bshd_(out_b, lse_b, resolved_sink, write_lse=return_lse)
         if lse_ht_out is not None:
             lse_ht_out[:, q_tok_off : q_tok_off + sq].copy_(lse_b.squeeze(0))
 
@@ -860,6 +856,18 @@ def sage_attn_quantized_varlen(
         q_blk_off += qb
         k_blk_off += kb
         v_blk_off += kb_base
+
+    if resolved_sink is not None and lse_ht_out is not None:
+        _apply_sink_lse_bshd_(
+            out.unsqueeze(0),
+            lse_ht_out.unsqueeze(0),
+            resolved_sink,
+            write_lse=return_lse,
+        )
+        if return_lse and empty_kv_q_ranges:
+            sink_col = resolved_sink.unsqueeze(1)
+            for q0, q1 in empty_kv_q_ranges:
+                lse_ht_out[:, q0:q1] = sink_col.expand(nheads, q1 - q0)
 
     return (out, lse_ht_out) if return_lse else out
 

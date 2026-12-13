@@ -753,9 +753,15 @@ def test_sage_attn_quantized_varlen_musa_graph_replay(seqlens: tuple[int, ...]):
 
 
 @supported_musa_compute_capability([31])
-def test_sage_attn_quantized_varlen_handles_head_sliced_qkv_views():
+@pytest.mark.parametrize(
+    "seqlens",
+    [(256, 256), (385, 271)],
+    ids=["uniform-strided", "varlen-strided"],
+)
+def test_sage_attn_quantized_varlen_handles_head_sliced_qkv_views(
+    seqlens: tuple[int, ...],
+):
     _manual_seed(2028)
-    seqlens = (256, 256)
     (
         q_pack,
         k_pack,
@@ -774,6 +780,7 @@ def test_sage_attn_quantized_varlen_handles_head_sliced_qkv_views():
         headdim=128,
         quant_recipe=(128, 128, -1, 128),
     )
+    sink_lse = torch.randn(3, device="musa", dtype=torch.float32)
     ref_out, ref_lse = mate.sage_attn_quantized_varlen(
         q_pack,
         k_pack,
@@ -786,11 +793,13 @@ def test_sage_attn_quantized_varlen_handles_head_sliced_qkv_views():
         seqlens_q=seqlens,
         seqlens_k=seqlens,
         quant_recipe=(128, 128, -1, 128),
+        sink_lse=sink_lse,
         return_lse=True,
     )
     fused_qkv = torch.cat((q_pack, k_pack, v_pack), dim=1)
     q_slice, k_slice, v_slice = fused_qkv[:, :3], fused_qkv[:, 3:6], fused_qkv[:, 6:9]
     assert not q_slice.is_contiguous()
+    assert q_slice.stride(-1) == 1
     got_out, got_lse = mate.sage_attn_quantized_varlen(
         q_slice,
         k_slice,
@@ -803,6 +812,7 @@ def test_sage_attn_quantized_varlen_handles_head_sliced_qkv_views():
         seqlens_q=seqlens,
         seqlens_k=seqlens,
         quant_recipe=(128, 128, -1, 128),
+        sink_lse=sink_lse,
         return_lse=True,
     )
     assert torch.equal(got_out, ref_out)
