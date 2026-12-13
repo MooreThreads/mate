@@ -510,6 +510,305 @@ def test_fp8_output_with_lse_returns_expected_tuple():
     assert out_scale.shape[-1] == 1
 
 
+def _pack_varlen_sage_inputs(
+    seqlens_q: tuple[int, ...],
+    seqlens_k: tuple[int, ...],
+    *,
+    num_q_heads: int,
+    num_kv_heads: int,
+    headdim: int,
+    quant_recipe: tuple[int, int, int, int],
+    qk_quant_dtype: str = "fp8",
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+]:
+    q_parts, k_parts, v_parts = [], [], []
+    qs_parts, ks_parts, vs_parts = [], [], []
+    ref_parts: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    for sq, sk in zip(seqlens_q, seqlens_k):
+        q_b, k_b, v_b = _make_inputs(
+            (1, sq, sk, num_q_heads, num_kv_heads, headdim, headdim)
+        )
+        qq, kk, vv, qs, ks, vs, q_ref, k_ref, v_ref = _build_prequantized_inputs(
+            q_b,
+            k_b,
+            v_b,
+            quant_recipe=quant_recipe,
+            qk_quant_dtype=qk_quant_dtype,
+        )
+        q_parts.append(qq.squeeze(0))
+        k_parts.append(kk.squeeze(0))
+        v_parts.append(vv.squeeze(0))
+        qs_parts.append(qs if quant_recipe == (-1, -1, -1, -1) else qs.squeeze(0))
+        ks_parts.append(ks if quant_recipe == (-1, -1, -1, -1) else ks.squeeze(0))
+        if quant_recipe == (-1, -1, -1, -1):
+            vs_parts.append(vs)
+        elif quant_recipe == (128, 128, -1, 128):
+            vs_parts.append(vs.squeeze(0))
+        else:
+            vs_parts.append(vs)
+        ref_parts.append((q_ref, k_ref, v_ref))
+
+    q_pack = torch.cat(q_parts, dim=0).contiguous()
+    k_pack = torch.cat(k_parts, dim=0).contiguous()
+    v_pack = torch.cat(v_parts, dim=0).contiguous()
+    if quant_recipe == (-1, -1, -1, -1):
+        # Re-quantize packed tensors as single tensor for (-1,-1,-1,-1)
+        raise NotImplementedError
+    qs_pack = torch.cat(qs_parts, dim=0).contiguous()
+    ks_pack = torch.cat(ks_parts, dim=0).contiguous()
+    vs_pack = torch.cat(vs_parts, dim=0).contiguous()
+    cu_q = torch.tensor(
+        [0] + [sum(seqlens_q[: i + 1]) for i in range(len(seqlens_q))],
+        device="musa",
+        dtype=torch.int32,
+    )
+    cu_k = torch.tensor(
+        [0] + [sum(seqlens_k[: i + 1]) for i in range(len(seqlens_k))],
+        device="musa",
+        dtype=torch.int32,
+    )
+    return q_pack, k_pack, v_pack, cu_q, cu_k, qs_pack, ks_pack, vs_pack, ref_parts
+
+
+@supported_musa_compute_capability([31])
+@pytest.mark.parametrize(
+    ("seqlens_q", "seqlens_k"),
+    [
+        ((512, 512), (512, 512)),
+        ((385, 271), (385, 271)),
+        ((257, 129, 300), (513, 255, 384)),
+    ],
+    ids=["uniform", "varlen-2", "varlen-3-cross"],
+)
+@pytest.mark.parametrize(
+    "quant_recipe",
+    [(128, 128, -1, 128), (128, 128, -1, 1)],
+    ids=["vblock128", "vchan"],
+)
+@pytest.mark.parametrize("with_sink", [False, True], ids=["no-sink", "with-sink"])
+def test_sage_attn_quantized_varlen_matches_segment_reference(
+    seqlens_q: tuple[int, ...],
+    seqlens_k: tuple[int, ...],
+    quant_recipe: tuple[int, int, int, int],
+    with_sink: bool,
+):
+    _manual_seed(2026)
+    num_q_heads, num_kv_heads, headdim = 4, 2, 128
+    (
+        q_pack,
+        k_pack,
+        v_pack,
+        cu_q,
+        cu_k,
+        qs_pack,
+        ks_pack,
+        vs_pack,
+        ref_parts,
+    ) = _pack_varlen_sage_inputs(
+        seqlens_q,
+        seqlens_k,
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        headdim=headdim,
+        quant_recipe=quant_recipe,
+    )
+    sink_lse = (
+        torch.randn(num_q_heads, device="musa", dtype=torch.float32) * 1.2
+        if with_sink
+        else None
+    )
+
+    out, lse = mate.sage_attn_quantized_varlen(
+        q_pack,
+        k_pack,
+        v_pack,
+        cu_q,
+        cu_k,
+        qs_pack,
+        ks_pack,
+        vs_pack,
+        seqlens_q=seqlens_q,
+        seqlens_k=seqlens_k,
+        quant_recipe=quant_recipe,
+        sink_lse=sink_lse,
+        return_lse=True,
+    )
+
+    ref_outs = []
+    ref_lses = []
+    for q_ref, k_ref, v_ref in ref_parts:
+        o_b, _, scores_b = attention_ref(
+            q_ref.cpu().to(torch.float32),
+            k_ref.cpu().to(torch.float32),
+            v_ref.cpu().to(torch.float32),
+            causal=False,
+            upcast=True,
+        )
+        l_b = torch.logsumexp(scores_b, dim=-1).squeeze(0).to(torch.float32)  # [H, S]
+        o_b_f32 = o_b.squeeze(0).to(torch.float32)  # [S, H, D]
+        if sink_lse is not None:
+            sl_cpu = sink_lse.cpu().view(num_q_heads, 1)
+            new_l = torch.logaddexp(l_b, sl_cpu)
+            scale = torch.exp(l_b - new_l).transpose(0, 1).unsqueeze(-1)
+            o_b_f32 = o_b_f32 * scale
+            l_b = new_l
+        ref_outs.append(o_b_f32)
+        ref_lses.append(l_b)
+
+    out_ref = torch.cat(ref_outs, dim=0)
+    lse_ref = torch.cat(ref_lses, dim=1)
+    out_cpu = out.cpu().to(torch.float32)
+    lse_cpu = lse.cpu().to(torch.float32)
+
+    assert out.shape == (sum(seqlens_q), num_q_heads, headdim)
+    assert out.dtype == torch.bfloat16
+    assert lse.shape == (num_q_heads, sum(seqlens_q))
+    assert lse.dtype == torch.float32
+    assert F.cosine_similarity(out_cpu.flatten(), out_ref.flatten(), dim=0) > 0.998
+    assert rmse(out_cpu, out_ref) < 1.5e-2
+    assert torch.allclose(lse_cpu, lse_ref, atol=2e-2, rtol=1e-2)
+
+
+@supported_musa_compute_capability([31])
+@pytest.mark.parametrize(
+    "seqlens",
+    [(512, 512), (385, 271)],
+    ids=["uniform-graph", "varlen-graph"],
+)
+def test_sage_attn_quantized_varlen_musa_graph_replay(seqlens: tuple[int, ...]):
+    _manual_seed(2027)
+    (
+        q_pack,
+        k_pack,
+        v_pack,
+        cu_q,
+        cu_k,
+        qs_pack,
+        ks_pack,
+        vs_pack,
+        _,
+    ) = _pack_varlen_sage_inputs(
+        seqlens,
+        seqlens,
+        num_q_heads=3,
+        num_kv_heads=3,
+        headdim=128,
+        quant_recipe=(128, 128, -1, 128),
+    )
+    sink_lse = torch.randn(3, device="musa", dtype=torch.float32)
+
+    eager_out, eager_lse = mate.sage_attn_quantized_varlen(
+        q_pack,
+        k_pack,
+        v_pack,
+        cu_q,
+        cu_k,
+        qs_pack,
+        ks_pack,
+        vs_pack,
+        seqlens_q=seqlens,
+        seqlens_k=seqlens,
+        quant_recipe=(128, 128, -1, 128),
+        sink_lse=sink_lse,
+        return_lse=True,
+    )
+
+    static_out = torch.empty_like(eager_out)
+    static_lse = torch.empty_like(eager_lse)
+    graph = torch.musa.MUSAGraph()
+    with torch.musa.graph(graph):
+        g_out, g_lse = mate.sage_attn_quantized_varlen(
+            q_pack,
+            k_pack,
+            v_pack,
+            cu_q,
+            cu_k,
+            qs_pack,
+            ks_pack,
+            vs_pack,
+            seqlens_q=seqlens,
+            seqlens_k=seqlens,
+            quant_recipe=(128, 128, -1, 128),
+            sink_lse=sink_lse,
+            return_lse=True,
+            out=static_out,
+        )
+        static_lse.copy_(g_lse)
+    static_out.zero_()
+    static_lse.zero_()
+    graph.replay()
+    torch.musa.synchronize()
+
+    assert torch.equal(static_out, eager_out)
+    assert torch.equal(static_lse, eager_lse)
+
+
+@supported_musa_compute_capability([31])
+def test_sage_attn_quantized_varlen_handles_head_sliced_qkv_views():
+    _manual_seed(2028)
+    seqlens = (256, 256)
+    (
+        q_pack,
+        k_pack,
+        v_pack,
+        cu_q,
+        cu_k,
+        qs_pack,
+        ks_pack,
+        vs_pack,
+        _,
+    ) = _pack_varlen_sage_inputs(
+        seqlens,
+        seqlens,
+        num_q_heads=3,
+        num_kv_heads=3,
+        headdim=128,
+        quant_recipe=(128, 128, -1, 128),
+    )
+    ref_out, ref_lse = mate.sage_attn_quantized_varlen(
+        q_pack,
+        k_pack,
+        v_pack,
+        cu_q,
+        cu_k,
+        qs_pack,
+        ks_pack,
+        vs_pack,
+        seqlens_q=seqlens,
+        seqlens_k=seqlens,
+        quant_recipe=(128, 128, -1, 128),
+        return_lse=True,
+    )
+    fused_qkv = torch.cat((q_pack, k_pack, v_pack), dim=1)
+    q_slice, k_slice, v_slice = fused_qkv[:, :3], fused_qkv[:, 3:6], fused_qkv[:, 6:9]
+    assert not q_slice.is_contiguous()
+    got_out, got_lse = mate.sage_attn_quantized_varlen(
+        q_slice,
+        k_slice,
+        v_slice,
+        cu_q,
+        cu_k,
+        qs_pack,
+        ks_pack,
+        vs_pack,
+        seqlens_q=seqlens,
+        seqlens_k=seqlens,
+        quant_recipe=(128, 128, -1, 128),
+        return_lse=True,
+    )
+    assert torch.equal(got_out, ref_out)
+    assert torch.equal(got_lse, ref_lse)
+
+
 # @supported_musa_compute_capability([31])
 # @pytest.mark.parametrize(
 #    ("operand", "quant_recipe", "quant_dtype", "smooth_k"),

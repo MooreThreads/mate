@@ -71,6 +71,7 @@ Low-level pre-quantized SageAttention entrypoints for direct integration when
 the ``sageattention`` wrapper is not the right surface.
 
 - ``mate.sage_attn_quantized``
+- ``mate.sage_attn_quantized_varlen``
 - ``mate.sage_attn_quantized_with_kvcache``
 
 GEMM

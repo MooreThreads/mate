@@ -76,6 +76,7 @@ _LAZY_ATTR_MODULES = {
     "qsa_mqa_prefill": "qsa_interface",
     "qsa_sparse_attention": "qsa_interface",
     "sage_attn_quantized": "sage_attention_interface",
+    "sage_attn_quantized_varlen": "sage_attention_interface",
     "sage_attn_quantized_with_kvcache": "sage_attention_interface",
 }
 
@@ -124,6 +125,7 @@ __all__ = [
     "msa_plan",
     "MsaRuntimeMetadata",
     "sage_attn_quantized",
+    "sage_attn_quantized_varlen",
     "sage_attn_quantized_with_kvcache",
     "sage_attention_interface",
     "sparse_msa",
