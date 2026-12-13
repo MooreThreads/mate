@@ -15,7 +15,18 @@ def _module():
     return gen_jit_spec(
         "twin_vsa",
         [env.MATE_CSRC_DIR / "twin_vsa.mu"],
-        extra_cuda_cflags=["-O3", "-fno-strict-aliasing", "-fno-signed-zeros"],
+        extra_cuda_cflags=[
+            "-O3",
+            "-ffast-math",
+            "-fmusa-flush-denormals-to-zero",
+            "-fno-signed-zeros",
+            "-mllvm",
+            "-mtgpu-opt-level=1",
+            "-mllvm",
+            "-mtgpu-load-store-opt=1",
+            "-mllvm",
+            "-mtgpu-fold-global-ldst=1",
+        ],
         extra_include_paths=[
             env.MATE_INCLUDE_DIR,
             env.MATE_CSRC_DIR,
@@ -64,16 +75,44 @@ def twin_vsa(
     if q.device.type != "musa" or torch.musa.get_device_capability(q.device) != (3, 1):
         raise ValueError("TwinVSA requires MUSA MP31")
 
-    # Per-row flags, partner and candidate, eight job fields, bitset, and
-    # at most N union entries. One extra safety flag per head.
+    rows = heads * n
+    if rows * n >= 2**31:
+        raise ValueError("the block mask must have fewer than 2**31 elements")
+    # The device planner falls back to normal paired jobs if too many rows
+    # cross the threshold. Its 14-bit slot index holds 1024 x 16 slices.
+    limit = min(1024, (rows + 9) // 10) if pair_rows else 0
+    capacity = rows + limit * 16
     words = (n + 31) // 32
+    workspace = 0
+    if pair_rows:
+        workspace = (
+            rows * (380 + words)
+            + heads * ((n + 255) // 256) * 256 * 12
+            + (rows * 17 + 256) * 22
+            + n * 16
+            + 65536
+        )
     scratch = torch.empty(
-        heads * n * (11 + words + n) + heads, dtype=torch.int32, device=q.device
+        rows * (3 + words + n) + heads + 4 + 8 * capacity + workspace,
+        dtype=torch.int32,
+        device=q.device,
     )
+    partial = q.new_empty((limit * 16, 64, 128))
+    lse = q.new_empty((limit * 16, 64), dtype=torch.float32)
     output = torch.zeros_like(q)
     packed_k = torch.empty_like(k)
     with torch.musa.device(q.device):
         _module().run(
-            q, k, v, block_mask, block_sizes, output, packed_k, scratch, pair_rows
+            q,
+            k,
+            v,
+            block_mask,
+            block_sizes.clamp(0, 64),
+            output,
+            packed_k,
+            scratch,
+            partial,
+            lse,
+            pair_rows,
         )
     return output

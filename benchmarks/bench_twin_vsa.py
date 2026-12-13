@@ -17,10 +17,34 @@ def main():
     parser.add_argument("--topk", type=int, default=64)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--repeat", type=int, default=20)
+    parser.add_argument(
+        "--prefix-blocks",
+        type=int,
+        default=0,
+        help="Dense query and key tiles at the start",
+    )
+    parser.add_argument(
+        "--mixed",
+        action="store_true",
+        help="Vary the video-only budget from 8 to 192 tiles",
+    )
+    parser.add_argument(
+        "--flush", action="store_true", help="Touch 512 MiB before each measurement"
+    )
     args = parser.parse_args()
     h, n, k = args.heads, args.blocks, args.topk
-    if not 0 < k <= n or args.repeat < 2 or args.warmup < 1:
-        parser.error("require 0 < topk <= blocks, repeat >= 2, warmup >= 1")
+    p = args.prefix_blocks
+    if not 0 <= p < n or not 0 < k <= n - p or args.repeat < 2 or args.warmup < 1:
+        parser.error(
+            "require 0 <= prefix-blocks < blocks, 0 < topk <= blocks - prefix-blocks, repeat >= 2, warmup >= 1"
+        )
+    if args.mixed and n - p < 192:
+        parser.error("--mixed requires at least 192 video blocks")
+    flush = (
+        torch.zeros(512 * 1024 * 1024, dtype=torch.int8, device="musa")
+        if args.flush
+        else None
+    )
     torch.manual_seed(31)
     inputs = [
         torch.randn(h, n * 64, 128, dtype=torch.bfloat16, device="musa")
@@ -34,15 +58,30 @@ def main():
         masks = []
         for _ in range(2):
             mask = torch.zeros(h, n, n, dtype=torch.bool, device="musa")
-            indices = torch.rand(h, n, n, device="musa").topk(k, -1).indices
+            scores = torch.rand(h, n - p, n - p, device="musa")
             if shared:
-                indices[:, 1::2] = indices[:, : n - 1 : 2]
-            masks.append(mask.scatter_(-1, indices, True))
+                scores[:, 1::2] = scores[:, : n - p - 1 : 2].clone()
+            mask[:, :p] = True
+            mask[:, :, :p] = True
+            video = mask[:, p:, p:]
+            if args.mixed:
+                budgets = (8, 16, 32, 64, 128, 192)
+                counts = torch.tensor(
+                    [budgets[(i // 2) % len(budgets)] for i in range(n - p)],
+                    device="musa",
+                )
+                video.copy_(scores.argsort(-1).argsort(-1) < counts[None, :, None])
+            else:
+                video.scatter_(-1, scores.topk(k, -1).indices, True)
+            masks.append(mask)
         times = {False: [], True: []}
         for i in range(-args.warmup, args.repeat):
             runs = {}
-            for pair in (False, True) if i % 2 else (True, False):
+            for pair in (False, True) if (i // 2) % 2 else (True, False):
                 start, end = (torch.musa.Event(enable_timing=True) for _ in range(2))
+                if flush is not None:
+                    flush.add_(1)
+                    torch.musa.synchronize()
                 start.record()
                 runs[pair] = twin_vsa(*inputs, masks[i % 2], sizes, pair_rows=pair)
                 end.record()

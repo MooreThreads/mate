@@ -45,12 +45,15 @@ def test_reference_masks_each_partner_independently():
     assert not output[:, 81:].any()
 
 
-@pytest.mark.skipif(
+requires_mp31 = pytest.mark.skipif(
     not hasattr(torch, "musa")
     or not torch.musa.is_available()
     or torch.musa.get_device_capability() != (3, 1),
     reason="requires MUSA MP31",
 )
+
+
+@requires_mp31
 @pytest.mark.parametrize("n", [1, 5, 33])
 @pytest.mark.parametrize("magnitude", [0.5, 4.0])
 def test_replan_on_each_call(n, magnitude):
@@ -70,3 +73,45 @@ def test_replan_on_each_call(n, magnitude):
         for pair in (True, False):
             result = twin_vsa(*inputs, device_mask, device_sizes, pair_rows=pair)
             torch.testing.assert_close(result.float().cpu(), ref, atol=0.02, rtol=0.02)
+
+
+@requires_mp31
+def test_split_prefix_partial_tiles_and_fallback():
+    # Two dense rows cross the split threshold. Other rows have dissimilar
+    # sparse masks. A second head exceeds the norm bound and must use fallback.
+    n = 144
+    gen = torch.Generator().manual_seed(902)
+    q, k, v = [torch.randn(2, n * 64, 128, generator=gen).bfloat16() for _ in range(3)]
+    q[1] *= 4
+    sizes = torch.full((n,), 64, dtype=torch.int32)
+    sizes[:6] = torch.tensor([5, 64, 0, 1, 32, 33])
+    mask = torch.rand(2, n, n, generator=gen) < 0.08
+    mask[:, :2] = True
+    mask[:, :, 0] = True
+    mask[:, -1] = False
+    inputs = [t.to("musa") for t in (q, k, v, mask, sizes)]
+    valid = (torch.arange(64) < sizes[:, None]).flatten()
+    for pair in (True, False):
+        out = twin_vsa(*inputs, pair_rows=pair).cpu().float()
+        assert not out[:, ~valid].count_nonzero()
+        for head in range(2):
+            for row in (0, 1, 3, 4, 5, 9, n - 1):
+                sl = slice(row * 64, row * 64 + int(sizes[row]))
+                selected = mask[head, row].repeat_interleave(64) & valid
+                if not selected.any():
+                    assert not out[head, sl].count_nonzero()
+                    continue
+                scores = q[head, sl].float() @ k[head, selected].float().T
+                ref = (scores * 128**-0.5).softmax(-1) @ v[head, selected].float()
+                torch.testing.assert_close(out[head, sl], ref, atol=0.02, rtol=0.02)
+
+
+@requires_mp31
+def test_single_valid_key_preserves_row_identity():
+    q = torch.zeros(1, 64, 128, dtype=torch.bfloat16, device="musa")
+    v = torch.eye(64, 128, dtype=torch.bfloat16).unsqueeze(0).to("musa")
+    mask = torch.ones(1, 1, 1, dtype=torch.bool, device="musa")
+    sizes = torch.ones(1, dtype=torch.int32, device="musa")
+    actual = twin_vsa(q, q, v, mask, sizes).cpu()
+    assert actual[0, 0, 0] == 1
+    assert actual.count_nonzero() == 1
