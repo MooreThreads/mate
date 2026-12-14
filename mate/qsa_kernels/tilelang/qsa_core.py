@@ -740,8 +740,8 @@ def _qsa_core_paged_prefill_kernel(
         or assume_full_blocks
     ):
         raise ValueError("WS prefill requires 24/2 heads and ordinary descriptors.")
-    if kv_page_size < 0 or (kv_page_size and not warp_specialized):
-        raise ValueError("unflattened paged K/V is only supported by WS prefill.")
+    if kv_page_size < 0:
+        raise ValueError("kv_page_size must be nonnegative.")
     if block_n != 64:
         raise ValueError("prefill requires block_n=64 for its producer layout.")
     if direct_async_gather and not predecode_physical_ids:
@@ -855,6 +855,7 @@ def _qsa_core_paged_prefill_kernel(
                 clear_accum=True,
                 policy=T.GemmWarpPolicy.FullRow,
             )
+            T.warpgroup_wait(0)
             for i, n in T.Parallel(block_h, block_n):
                 valid = (i < gqa_group_size) and physical_shared[n] >= 0
                 scores[i, n] = T.if_then_else(
@@ -862,7 +863,6 @@ def _qsa_core_paged_prefill_kernel(
                     scores[i, n],
                     -T.infinity(accum_dtype),
                 )
-            T.warpgroup_wait(0)
             T.mbarrier_arrive(barriers[3 + barrier_slot])
             T.copy(scores_max, scores_max_prev)
             T.fill(scores_max, -3.4028234663852886e38)
@@ -1318,8 +1318,18 @@ def _qsa_core_paged_prefill_kernel(
                 # Runtime int64 strides preserve independent K/V storage spans.
                 k_bytes = cosize(k.shape, k.strides) * 2
                 v_bytes = cosize(v.shape, v.strides) * 2
-                k_robust_desc = T.make_robust_desc(T.address_of(k[0, 0, 0]), k_bytes)
-                v_robust_desc = T.make_robust_desc(T.address_of(v[0, 0, 0]), v_bytes)
+                k_robust_desc = T.make_robust_desc(
+                    T.address_of(k[0, 0, 0, 0])
+                    if kv_page_size
+                    else T.address_of(k[0, 0, 0]),
+                    k_bytes,
+                )
+                v_robust_desc = T.make_robust_desc(
+                    T.address_of(v[0, 0, 0, 0])
+                    if kv_page_size
+                    else T.address_of(v[0, 0, 0]),
+                    v_bytes,
+                )
                 q_head_start = kv_head * gqa_group_size
                 tid = T.get_thread_binding()
                 if tid >= 128:
@@ -1352,6 +1362,7 @@ def _qsa_core_paged_prefill_kernel(
                         T.sync_threads(14, 128)
                     # Keep dummy SQMMA rows local; global Q uses logical heads.
                     T.clear(q_shared)
+                    T.sync_threads(15, 128)
                     T.copy(
                         q[
                             row_id,

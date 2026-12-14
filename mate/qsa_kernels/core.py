@@ -347,6 +347,16 @@ def run_qsa_core_paged(
         page_size,
         flat_physical_metadata,
     )
+    # Paged addressing lets the same vectorized gather read a strided
+    # [pages, page_size, Hkv, D] view (vLLM's K|V-interleaved cache) in place.
+    strided_kv = not (key.is_contiguous() and value.is_contiguous())
+    if strided_kv:
+        key_arg, value_arg = key, value
+        kv_page_size = int(key.shape[1])
+    else:
+        key_arg = key.view(-1, kv_heads, 256)
+        value_arg = value.view(-1, kv_heads, 256)
+        kv_page_size = 0
     if (
         kv_heads == 1
         and group == 3
@@ -356,8 +366,6 @@ def run_qsa_core_paged(
         and tile_m == 16
         and cache_metadata
         and flat_physical_metadata
-        and key.is_contiguous()
-        and value.is_contiguous()
     ):
         # Reuse the local-head TME pipeline without padding the input metadata.
         output = _launch_qsa_kernel(
@@ -368,11 +376,12 @@ def run_qsa_core_paged(
                 direct_async_gather=True,
                 kv_heads=kv_heads,
                 gqa_group_size=group,
+                kv_page_size=kv_page_size,
                 dtype_name=str(query.dtype).removeprefix("torch."),
             ),
             query,
-            key.view(-1, kv_heads, 256),
-            value.view(-1, kv_heads, 256),
+            key_arg,
+            value_arg,
             physical_metadata,
             out=out,
         )
@@ -437,10 +446,17 @@ def _validate_prefill_inputs(
     index_name,
 ):
     """Validate the shared paged prefill ABI without repairing input layouts."""
-    if query.ndim != 3 or tuple(query.shape[-2:]) != (24, 256):
-        raise ValueError("query must have shape [rows, 24, 256].")
-    if key.ndim != 4 or tuple(key.shape[2:]) != (2, 256):
-        raise ValueError("key must have shape [pages, page_size, 2, 256].")
+    if query.ndim != 3 or int(query.shape[-1]) != 256:
+        raise ValueError("query must have shape [rows, Hq, 256].")
+    if key.ndim != 4 or int(key.shape[-1]) != 256:
+        raise ValueError("key must have shape [pages, page_size, Hkv, 256].")
+    if value.shape != key.shape:
+        raise ValueError("value must have the same shape as key.")
+    heads, kv_heads = int(query.shape[-2]), int(key.shape[-2])
+    if heads <= 0 or kv_heads <= 0 or heads % kv_heads or heads // kv_heads > 16:
+        raise ValueError(
+            "QSA prefill requires positive divisible Hq/Hkv with group <= 16."
+        )
     if (
         query.dtype not in (torch.bfloat16, torch.float16)
         or key.dtype != query.dtype
@@ -613,6 +629,7 @@ def run_qsa_core_paged_prefill(
     use_tme_output: bool = True,
     assume_full_blocks: bool = False,
     warp_specialized: bool = False,
+    kv_page_size: int = 0,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run the dedicated paged prefill kernel.
@@ -627,6 +644,7 @@ def run_qsa_core_paged_prefill(
     if (
         direct_async_gather
         and not warp_specialized
+        and not kv_page_size
         and (not key.is_contiguous() or not value.is_contiguous())
     ):
         raise ValueError("direct_async_gather requires contiguous K/V tensors")
@@ -640,24 +658,29 @@ def run_qsa_core_paged_prefill(
         seq_lens,
         block_table,
         block_n=block_n,
-        allow_strided_kv=warp_specialized,
+        allow_strided_kv=bool(warp_specialized or kv_page_size),
     )
-    key_flat = key if warp_specialized else key.view(-1, 2, 256)
-    value_flat = value if warp_specialized else value.view(-1, 2, 256)
+    paged_kv = bool(warp_specialized or kv_page_size)
+    kv_heads = int(key.shape[-2])
+    gqa_group_size = int(query.shape[-2]) // kv_heads
+    key_flat = key if paged_kv else key.view(-1, kv_heads, 256)
+    value_flat = value if paged_kv else value.view(-1, kv_heads, 256)
     robust_size_bytes = key_flat.numel() * key_flat.element_size()
-    wide_address = robust_size_bytes >= (1 << 31)
+    wide_address = bool(paged_kv or robust_size_bytes >= (1 << 31))
     output = _launch_qsa_kernel(
         _qsa_core_paged_prefill_kernel(
             block_n=block_n,
             scale=float(scale) * _LOG2E,
             structured_microblocks=False,
             predecode_physical_ids=bool(predecode_physical_ids),
-            disable_index_type_promotion=not (wide_address or warp_specialized),
+            disable_index_type_promotion=not (wide_address or paged_kv),
             direct_async_gather=bool(direct_async_gather),
             use_tme_output=bool(use_tme_output),
             assume_full_blocks=bool(assume_full_blocks),
             warp_specialized=warp_specialized,
-            kv_page_size=int(key.shape[1]) if warp_specialized else 0,
+            kv_heads=kv_heads,
+            gqa_group_size=gqa_group_size,
+            kv_page_size=int(key.shape[1]) if paged_kv else 0,
             dtype_name=str(query.dtype).removeprefix("torch."),
         ),
         query,
@@ -692,6 +715,7 @@ def run_qsa_core_paged_prefill_blocks(
     compact_dynamic_tiles: bool = False,
     prefetch_next_descriptor: bool | None = None,
     warp_specialized: bool = False,
+    kv_page_size: int = 0,
     out: torch.Tensor | None = None,
     _full_blocks_proven: bool = False,
 ) -> torch.Tensor:
@@ -729,6 +753,7 @@ def run_qsa_core_paged_prefill_blocks(
     if (
         direct_async_gather
         and not warp_specialized
+        and not kv_page_size
         and (not key.is_contiguous() or not value.is_contiguous())
     ):
         raise ValueError("direct_async_gather requires contiguous K/V tensors")
@@ -746,13 +771,16 @@ def run_qsa_core_paged_prefill_blocks(
         omit_empty_tail=omit_empty_tail,
         compact_tail=bool(compact_tail or compact_dynamic_tiles),
         active_tile_marker=bool(compact_dynamic_tiles),
-        allow_strided_kv=warp_specialized,
+        allow_strided_kv=bool(warp_specialized or kv_page_size),
         _full_blocks_proven=_full_blocks_proven,
     )
-    key_flat = key if warp_specialized else key.view(-1, 2, 256)
-    value_flat = value if warp_specialized else value.view(-1, 2, 256)
+    paged_kv = bool(warp_specialized or kv_page_size)
+    kv_heads = int(key.shape[-2])
+    gqa_group_size = int(query.shape[-2]) // kv_heads
+    key_flat = key if paged_kv else key.view(-1, kv_heads, 256)
+    value_flat = value if paged_kv else value.view(-1, kv_heads, 256)
     robust_size_bytes = key_flat.numel() * key_flat.element_size()
-    requires_wide = robust_size_bytes >= (1 << 31)
+    requires_wide = bool(paged_kv or robust_size_bytes >= (1 << 31))
     if wide_address is None:
         wide_address = requires_wide
     elif not wide_address and requires_wide:
@@ -782,7 +810,7 @@ def run_qsa_core_paged_prefill_blocks(
         scale=float(scale) * _LOG2E,
         structured_microblocks=True,
         predecode_physical_ids=bool(predecode_physical_ids),
-        disable_index_type_promotion=not (wide_address or warp_specialized),
+        disable_index_type_promotion=not (wide_address or paged_kv),
         direct_async_gather=bool(direct_async_gather),
         use_tme_output=bool(use_tme_output),
         assume_full_blocks=bool(assume_full_blocks or omit_empty_tail),
@@ -793,7 +821,9 @@ def run_qsa_core_paged_prefill_blocks(
             int(query.shape[0]) >= 8192 and int(robust_size_bytes) >= 1 << 30
         ),
         warp_specialized=warp_specialized,
-        kv_page_size=int(key.shape[1]) if warp_specialized else 0,
+        kv_heads=kv_heads,
+        gqa_group_size=gqa_group_size,
+        kv_page_size=int(key.shape[1]) if paged_kv else 0,
         dtype_name=str(query.dtype).removeprefix("torch."),
     )
     return _launch_qsa_kernel(kernel, query, key_flat, value_flat, descriptors, out=out)
@@ -1778,16 +1808,20 @@ def _run_sparse_attention(inputs):
     if backend == "tilelang" and paged_eligible:
         fused_split_gate = gate if num_splits > 1 and not return_lse else None
         if num_splits == 1 and not return_lse:
-            tme_prefill = (
-                canonical_heads
-                and key.is_contiguous()
-                and value.is_contiguous()
-                and _use_qsa_tme_prefill(
-                    int(metadata.flat.shape[0]),
-                    int(indices.shape[-1]),
-                    num_splits,
-                    structured_microblocks=structured_prefill,
-                )
+            contiguous_kv = key.is_contiguous() and value.is_contiguous()
+            # A paged 4-D view with unit feature stride is read in place by the
+            # same direct-gather producer; no flattening or copy is needed.
+            paged_strided = (
+                not contiguous_kv
+                and key.ndim == 4
+                and key.stride(-1) == 1
+                and value.stride(-1) == 1
+            )
+            tme_prefill = (contiguous_kv or paged_strided) and _use_qsa_tme_prefill(
+                int(metadata.flat.shape[0]),
+                int(indices.shape[-1]),
+                num_splits,
+                structured_microblocks=structured_prefill,
             )
             if warp_specialized and num_splits == 1 and int(indices.shape[-1]) == 2051:
                 # The normal TME guard keeps the measured structured rows>=6
@@ -1808,9 +1842,11 @@ def _run_sparse_attention(inputs):
                     "out": inputs.out_flat,
                 }
                 if not warp_specialized:
-                    prefill_kwargs["direct_async_gather"] = (
-                        key.is_contiguous() and value.is_contiguous()
+                    prefill_kwargs["direct_async_gather"] = bool(
+                        contiguous_kv or paged_strided
                     )
+                    if paged_strided:
+                        prefill_kwargs["kv_page_size"] = int(key.shape[1])
                 if structured_prefill:
                     if not warp_specialized:
                         # Compact layout is a producer-supplied contract;
