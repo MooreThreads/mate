@@ -203,3 +203,57 @@ def test_magi2_multimodal_logits_and_sinkhorn_match_exact():
         exact=False,
     )
     torch.testing.assert_close(got_sink, ref_sink, rtol=1e-5, atol=1e-6)
+
+
+@_MUSA
+def test_tilelang_vs_triton_parity_and_musa_graph_replay(monkeypatch):
+    pytest.importorskip("tilelang")
+    from mate.mega_mhc_kernel import mhc_fused_post_pre_fused, prewarm_mega_tilelang
+
+    hc, hidden, tokens = 4, 3072, 260
+    gen = torch.Generator(device="cpu").manual_seed(47)
+    x = torch.randn(tokens, hidden, generator=gen).to("musa").to(torch.bfloat16)
+    res = torch.randn(tokens, hc, hidden, generator=gen).to("musa").to(torch.bfloat16)
+    post = (torch.sigmoid(torch.randn(tokens, hc, 1, generator=gen)) * 2.0).to("musa")
+    comb = torch.softmax(torch.randn(tokens, hc, hc, generator=gen), -1).to("musa")
+    fn = (torch.randn(24, hc * hidden, generator=gen) * 0.01).to("musa")
+    sc = torch.rand(3, generator=gen).to("musa")
+    bs = torch.randn(24, generator=gen).to("musa")
+    nw = (torch.randn(hidden, generator=gen) * 0.1 + 1.0).to("musa")
+    pw = (torch.randn(hc * hidden, generator=gen) * 0.1).to("musa")
+
+    kw = dict(
+        rms_eps=1e-6,
+        hc_pre_eps=0.0,
+        hc_sinkhorn_eps=1e-12,
+        hc_post_mult_value=2.0,
+        sinkhorn_repeat=20,
+        norm_weight=nw,
+        norm_eps=1e-6,
+        prenorm_weight=pw,
+        prenorm_weight_offset=1.0,
+        sinkhorn_mode="matrix_exp",
+    )
+
+    monkeypatch.setenv("MATE_MEGA_TILELANG", "0")
+    triton_out = mhc_fused_post_pre_fused(x, res, post, comb, fn, sc, bs, **kw)
+
+    monkeypatch.setenv("MATE_MEGA_TILELANG", "1")
+    prewarm_mega_tilelang(hidden_size=hidden, num_modalities=3, device=x.device)
+    tl_out = mhc_fused_post_pre_fused(x, res, post, comb, fn, sc, bs, **kw)
+
+    for label, a, b in zip(("res", "post", "comb", "lin"), tl_out, triton_out):
+        torch.testing.assert_close(a.float(), b.float(), rtol=1e-2, atol=1e-2, msg=label)
+
+    # Verify MUSAGraph stream capture & replay of TileLang MEGA-MHC path
+    static_x = x.clone()
+    g = torch.musa.MUSAGraph()
+    with torch.musa.graph(g):
+        g_out = mhc_fused_post_pre_fused(static_x, res, post, comb, fn, sc, bs, **kw)
+    static_x.mul_(0.5)
+    g.replay()
+    torch.musa.synchronize()
+    eager_after = mhc_fused_post_pre_fused(static_x, res, post, comb, fn, sc, bs, **kw)
+    for a, b in zip(g_out, eager_after):
+        assert torch.equal(a, b)
+

@@ -34,6 +34,16 @@ import torch
 import triton
 import triton.language as tl
 
+from mate._mega_tilelang import (
+    prewarm_mega_tilelang,
+    try_tl_apply_pre_with_rmsnorm,
+    try_tl_post_mix_token_sqrsum,
+    try_tl_prenorm_tc_bf16x3,
+    try_tl_row_sqrsum_bf16,
+    try_tl_sinkhorn_mixes_epilogue,
+    try_tl_split_fp32_fn_to_bf16x3,
+)
+
 __all__ = [
     "MHC_BLOCK_T",
     "build_mhc_block_table",
@@ -44,6 +54,7 @@ __all__ = [
     "mhc_pre_fused",
     "mhc_sinkhorn_fused",
     "mixes_fp32acc",
+    "prewarm_mega_tilelang",
 ]
 
 MHC_BLOCK_T = 64
@@ -2289,32 +2300,44 @@ def mixes_fp32acc(
             (split_k, tokens, n_cols), device=x.device, dtype=torch.float32
         )
         sq_part = torch.empty((split_k, tokens), device=x.device, dtype=torch.float32)
-        _prenorm_tc_bf16x3_kernel[(t_blocks, split_k)](
+        if not try_tl_prenorm_tc_bf16x3(
             x_contig,
             fn,
-            fn,
-            sq_part,
-            sq_part,
-            sq_part,
             mix_part,
             sq_part,
-            tokens,
-            x_contig.stride(0),
-            fn.stride(0),
-            fn.stride(1),
-            0.0,
-            K=k_dim,
-            J=n_cols,
-            JP=jp,
-            BT=MHC_BLOCK_T,
-            BK=bk,
-            SPLIT_K=split_k,
-            EVEN_K=(k_dim % bk == 0),
-            HAS_PRENORM_W=False,
-            HAS_MOD_TABLE=False,
-            num_warps=8 if bk >= 256 else 4,
-            num_stages=2,
-        )
+            split_k=split_k,
+            has_pw=False,
+            pw_tensor=None,
+            prenorm_w_offset=0.0,
+            modality_table=None,
+            block_t=MHC_BLOCK_T,
+        ):
+            _prenorm_tc_bf16x3_kernel[(t_blocks, split_k)](
+                x_contig,
+                fn,
+                fn,
+                sq_part,
+                sq_part,
+                sq_part,
+                mix_part,
+                sq_part,
+                tokens,
+                x_contig.stride(0),
+                fn.stride(0),
+                fn.stride(1),
+                0.0,
+                K=k_dim,
+                J=n_cols,
+                JP=jp,
+                BT=MHC_BLOCK_T,
+                BK=bk,
+                SPLIT_K=split_k,
+                EVEN_K=(k_dim % bk == 0),
+                HAS_PRENORM_W=False,
+                HAS_MOD_TABLE=False,
+                num_warps=8 if bk >= 256 else 4,
+                num_stages=2,
+            )
         return mix_part.squeeze(0) if split_k == 1 else mix_part.sum(dim=0)
 
     block_k = block or 256
@@ -2381,28 +2404,36 @@ def mhc_logits_fused(
         w_bf16x3 = torch.empty(
             (3 * n_cols, k_dim), dtype=torch.bfloat16, device=flattened.device
         )
-        _split_fp32_fn_to_bf16x3_kernel[(n_cols, triton.cdiv(k_dim, 512))](
+        if not try_tl_split_fp32_fn_to_bf16x3(
             fn,
-            pw_tensor.reshape(k_dim) if has_pw else fn,
             w_bf16x3,
-            fn.stride(0),
-            fn.stride(1),
-            k_dim,
-            float(prenorm_weight_offset),
-            J=n_cols,
-            BLOCK_K=512,
-            HAS_PRENORM_W=has_pw,
-            num_warps=4,
-        )
+            has_pw=has_pw,
+            pw_tensor=pw_tensor if has_pw else None,
+            prenorm_w_offset=float(prenorm_weight_offset),
+        ):
+            _split_fp32_fn_to_bf16x3_kernel[(n_cols, triton.cdiv(k_dim, 512))](
+                fn,
+                pw_tensor.reshape(k_dim) if has_pw else fn,
+                w_bf16x3,
+                fn.stride(0),
+                fn.stride(1),
+                k_dim,
+                float(prenorm_weight_offset),
+                J=n_cols,
+                BLOCK_K=512,
+                HAS_PRENORM_W=has_pw,
+                num_warps=4,
+            )
         sq = torch.empty((tokens,), dtype=torch.float32, device=flattened.device)
-        _row_sqrsum_bf16_kernel[(tokens,)](
-            x_contig,
-            sq,
-            x_contig.stride(0),
-            K=k_dim,
-            BLOCK_K=min(1024, max(64, triton.next_power_of_2(k_dim))),
-            num_warps=4,
-        )
+        if not try_tl_row_sqrsum_bf16(x_contig, sq):
+            _row_sqrsum_bf16_kernel[(tokens,)](
+                x_contig,
+                sq,
+                x_contig.stride(0),
+                K=k_dim,
+                BLOCK_K=min(1024, max(64, triton.next_power_of_2(k_dim))),
+                num_warps=4,
+            )
         mix_3 = torch.empty(
             (1, tokens, 3 * n_cols), dtype=torch.float32, device=flattened.device
         )
@@ -2439,32 +2470,47 @@ def mhc_logits_fused(
     sq_part = torch.empty(
         (split_k, tokens), device=flattened.device, dtype=torch.float32
     )
-    _prenorm_tc_bf16x3_kernel[(t_blocks, split_k)](
+    tl_split_k = _choose_tc_split_k(t_blocks, k_dim, 128)
+    if split_k == tl_split_k and try_tl_prenorm_tc_bf16x3(
         x_contig,
         fn,
-        pw_tensor,
-        starts,
-        ends,
-        mods,
         mix_part,
         sq_part,
-        tokens,
-        x_contig.stride(0),
-        fn.stride(0),
-        fn.stride(1),
-        float(prenorm_weight_offset),
-        K=k_dim,
-        J=n_cols,
-        JP=jp,
-        BT=MHC_BLOCK_T,
-        BK=bk,
-        SPLIT_K=split_k,
-        EVEN_K=(k_dim % bk == 0),
-        HAS_PRENORM_W=has_pw,
-        HAS_MOD_TABLE=has_mod,
-        num_warps=8 if bk >= 256 else 4,
-        num_stages=2,
-    )
+        split_k=split_k,
+        has_pw=has_pw,
+        pw_tensor=pw_tensor if has_pw else None,
+        prenorm_w_offset=float(prenorm_weight_offset),
+        modality_table=modality_table,
+        block_t=MHC_BLOCK_T,
+    ):
+        pass
+    else:
+        _prenorm_tc_bf16x3_kernel[(t_blocks, split_k)](
+            x_contig,
+            fn,
+            pw_tensor,
+            starts,
+            ends,
+            mods,
+            mix_part,
+            sq_part,
+            tokens,
+            x_contig.stride(0),
+            fn.stride(0),
+            fn.stride(1),
+            float(prenorm_weight_offset),
+            K=k_dim,
+            J=n_cols,
+            JP=jp,
+            BT=MHC_BLOCK_T,
+            BK=bk,
+            SPLIT_K=split_k,
+            EVEN_K=(k_dim % bk == 0),
+            HAS_PRENORM_W=has_pw,
+            HAS_MOD_TABLE=has_mod,
+            num_warps=8 if bk >= 256 else 4,
+            num_stages=2,
+        )
     mixes = mix_part.squeeze(0) if split_k == 1 else mix_part.sum(dim=0)
     sq = sq_part.squeeze(0) if split_k == 1 else sq_part.sum(dim=0)
     inv_rms = torch.rsqrt(sq * (1.0 / float(k_dim)) + float(rms_eps))
@@ -2637,33 +2683,41 @@ def _run_tc_prenorm_and_sinkhorn(
         w_bf16x3 = torch.empty(
             (72, k_dim), dtype=torch.bfloat16, device=source_flat.device
         )
-        _split_fp32_fn_to_bf16x3_kernel[(24, triton.cdiv(k_dim, 512))](
+        if not try_tl_split_fp32_fn_to_bf16x3(
             fn,
-            pw_tensor.reshape(k_dim) if has_pw else fn,
             w_bf16x3,
-            fn.stride(0),
-            fn.stride(1),
-            k_dim,
-            float(prenorm_weight_offset),
-            J=24,
-            BLOCK_K=512,
-            HAS_PRENORM_W=has_pw,
-            num_warps=4,
-        )
+            has_pw=has_pw,
+            pw_tensor=pw_tensor if has_pw else None,
+            prenorm_w_offset=float(prenorm_weight_offset),
+        ):
+            _split_fp32_fn_to_bf16x3_kernel[(24, triton.cdiv(k_dim, 512))](
+                fn,
+                pw_tensor.reshape(k_dim) if has_pw else fn,
+                w_bf16x3,
+                fn.stride(0),
+                fn.stride(1),
+                k_dim,
+                float(prenorm_weight_offset),
+                J=24,
+                BLOCK_K=512,
+                HAS_PRENORM_W=has_pw,
+                num_warps=4,
+            )
         if sq_precomputed is not None:
             sq_buf = sq_precomputed
         else:
             sq_buf = torch.empty(
                 (tokens,), dtype=torch.float32, device=source_flat.device
             )
-            _row_sqrsum_bf16_kernel[(tokens,)](
-                src_c,
-                sq_buf,
-                src_c.stride(0),
-                K=k_dim,
-                BLOCK_K=min(1024, max(64, triton.next_power_of_2(k_dim))),
-                num_warps=4,
-            )
+            if not try_tl_row_sqrsum_bf16(src_c, sq_buf):
+                _row_sqrsum_bf16_kernel[(tokens,)](
+                    src_c,
+                    sq_buf,
+                    src_c.stride(0),
+                    K=k_dim,
+                    BLOCK_K=min(1024, max(64, triton.next_power_of_2(k_dim))),
+                    num_warps=4,
+                )
         mix_3 = torch.empty(
             (1, tokens, 72), dtype=torch.float32, device=source_flat.device
         )
@@ -2675,7 +2729,7 @@ def _run_tc_prenorm_and_sinkhorn(
             trans_b=True,
             backend="mudnn",
         )
-        _sinkhorn_mixes_epilogue_kernel[(triton.cdiv(tokens, MHC_BLOCK_T),)](
+        if not try_tl_sinkhorn_mixes_epilogue(
             mix_3,
             sq_buf,
             mix_scales,
@@ -2683,20 +2737,39 @@ def _run_tc_prenorm_and_sinkhorn(
             prev_out,
             post_out,
             comb_out,
-            tokens,
-            float(hc_norm_eps),
-            float(hc_pre_eps),
-            float(hc_post_scale),
-            float(sinkhorn_eps),
-            K=k_dim,
-            SPLIT_K=1,
-            REPEAT=int(num_sinkhorn_iters),
-            BLOCK_T=MHC_BLOCK_T,
-            PER_COL_SCALE=(mix_scales.numel() == 24),
-            MATRIX_EXP_MODE=(sinkhorn_mode == "matrix_exp"),
-            THREE_WAY_SPLIT=True,
-            num_warps=2,
-        )
+            tokens=tokens,
+            k_dim=k_dim,
+            split_k=1,
+            repeat=int(num_sinkhorn_iters),
+            matrix_exp_mode=(sinkhorn_mode == "matrix_exp"),
+            three_way_split=True,
+            hc_norm_eps=float(hc_norm_eps),
+            hc_pre_eps=float(hc_pre_eps),
+            hc_post_scale=float(hc_post_scale),
+            sinkhorn_eps=float(sinkhorn_eps),
+        ):
+            _sinkhorn_mixes_epilogue_kernel[(triton.cdiv(tokens, MHC_BLOCK_T),)](
+                mix_3,
+                sq_buf,
+                mix_scales,
+                mix_bases,
+                prev_out,
+                post_out,
+                comb_out,
+                tokens,
+                float(hc_norm_eps),
+                float(hc_pre_eps),
+                float(hc_post_scale),
+                float(sinkhorn_eps),
+                K=k_dim,
+                SPLIT_K=1,
+                REPEAT=int(num_sinkhorn_iters),
+                BLOCK_T=MHC_BLOCK_T,
+                PER_COL_SCALE=(mix_scales.numel() == 24),
+                MATRIX_EXP_MODE=(sinkhorn_mode == "matrix_exp"),
+                THREE_WAY_SPLIT=True,
+                num_warps=2,
+            )
         return
 
     bk = 256 if (k_dim >= 256 and k_dim % 256 == 0) else 128
@@ -2714,33 +2787,45 @@ def _run_tc_prenorm_and_sinkhorn(
     sq_part = torch.empty(
         (split_k, tokens), device=source_flat.device, dtype=torch.float32
     )
-    _prenorm_tc_bf16x3_kernel[(t_blocks, split_k)](
+    if not try_tl_prenorm_tc_bf16x3(
         source_flat,
         fn,
-        pw_tensor,
-        starts,
-        ends,
-        mods,
         mix_part,
         sq_part,
-        tokens,
-        source_flat.stride(0),
-        fn.stride(0),
-        fn.stride(1),
-        float(prenorm_weight_offset),
-        K=k_dim,
-        J=24,
-        JP=32,
-        BT=MHC_BLOCK_T,
-        BK=bk,
-        SPLIT_K=split_k,
-        EVEN_K=(k_dim % bk == 0),
-        HAS_PRENORM_W=has_pw,
-        HAS_MOD_TABLE=has_mod,
-        num_warps=8 if bk >= 256 else 4,
-        num_stages=2,
-    )
-    _sinkhorn_mixes_epilogue_kernel[(triton.cdiv(tokens, MHC_BLOCK_T),)](
+        split_k=split_k,
+        has_pw=has_pw,
+        pw_tensor=pw_tensor if has_pw else None,
+        prenorm_w_offset=float(prenorm_weight_offset),
+        modality_table=modality_table,
+        block_t=MHC_BLOCK_T,
+    ):
+        _prenorm_tc_bf16x3_kernel[(t_blocks, split_k)](
+            source_flat,
+            fn,
+            pw_tensor,
+            starts,
+            ends,
+            mods,
+            mix_part,
+            sq_part,
+            tokens,
+            source_flat.stride(0),
+            fn.stride(0),
+            fn.stride(1),
+            float(prenorm_weight_offset),
+            K=k_dim,
+            J=24,
+            JP=32,
+            BT=MHC_BLOCK_T,
+            BK=bk,
+            SPLIT_K=split_k,
+            EVEN_K=(k_dim % bk == 0),
+            HAS_PRENORM_W=has_pw,
+            HAS_MOD_TABLE=has_mod,
+            num_warps=8 if bk >= 256 else 4,
+            num_stages=2,
+        )
+    if not try_tl_sinkhorn_mixes_epilogue(
         mix_part,
         sq_part,
         mix_scales,
@@ -2748,20 +2833,39 @@ def _run_tc_prenorm_and_sinkhorn(
         prev_out,
         post_out,
         comb_out,
-        tokens,
-        float(hc_norm_eps),
-        float(hc_pre_eps),
-        float(hc_post_scale),
-        float(sinkhorn_eps),
-        K=k_dim,
-        SPLIT_K=split_k,
-        REPEAT=int(num_sinkhorn_iters),
-        BLOCK_T=MHC_BLOCK_T,
-        PER_COL_SCALE=(mix_scales.numel() == 24),
-        MATRIX_EXP_MODE=(sinkhorn_mode == "matrix_exp"),
-        THREE_WAY_SPLIT=False,
-        num_warps=2,
-    )
+        tokens=tokens,
+        k_dim=k_dim,
+        split_k=split_k,
+        repeat=int(num_sinkhorn_iters),
+        matrix_exp_mode=(sinkhorn_mode == "matrix_exp"),
+        three_way_split=False,
+        hc_norm_eps=float(hc_norm_eps),
+        hc_pre_eps=float(hc_pre_eps),
+        hc_post_scale=float(hc_post_scale),
+        sinkhorn_eps=float(sinkhorn_eps),
+    ):
+        _sinkhorn_mixes_epilogue_kernel[(triton.cdiv(tokens, MHC_BLOCK_T),)](
+            mix_part,
+            sq_part,
+            mix_scales,
+            mix_bases,
+            prev_out,
+            post_out,
+            comb_out,
+            tokens,
+            float(hc_norm_eps),
+            float(hc_pre_eps),
+            float(hc_post_scale),
+            float(sinkhorn_eps),
+            K=k_dim,
+            SPLIT_K=split_k,
+            REPEAT=int(num_sinkhorn_iters),
+            BLOCK_T=MHC_BLOCK_T,
+            PER_COL_SCALE=(mix_scales.numel() == 24),
+            MATRIX_EXP_MODE=(sinkhorn_mode == "matrix_exp"),
+            THREE_WAY_SPLIT=False,
+            num_warps=2,
+        )
 
 
 def mhc_pre_fused(
@@ -2937,42 +3041,54 @@ def mhc_pre_fused(
             else lin
         )
         nw_buf = norm_weight.contiguous() if norm_weight is not None else lin
-        apply_bh = (
-            max(128, triton.next_power_of_2(hidden_size))
-            if single_pass_h
-            else min(512, max(64, triton.next_power_of_2(hidden_size)))
-        )
-        apply_warps = (16 if apply_bh >= 4096 else 8) if single_pass_h else 4
-        _apply_pre_and_norm_kernel[(tokens,)](
-            flat,
-            pre_buf,
-            nw_buf,
-            lin_scratch,
-            lin,
-            fp8_out,
-            lin,
-            0,
-            0,
-            lin,
-            0,
-            0,
-            float(norm_eps),
-            1.0,
-            float(fp8_scale or 1.0),
-            H=hidden_size,
-            K=k_dim,
-            BLOCK_H=apply_bh,
-            HAS_RMSNORM=norm_weight is not None,
-            HAS_RMSNORM_SCALE=False,
-            HAS_GROUP_FP8=False,
-            HAS_SIMPLE_FP8=has_fp8,
-            HAS_SF=False,
-            USE_UE8M0=False,
-            HAS_SHARED_SF=False,
-            SHARED_BLOCK_M=128,
-            SINGLE_PASS_H=single_pass_h,
-            num_warps=apply_warps,
-        )
+        if not (
+            norm_weight is not None
+            and not has_fp8
+            and try_tl_apply_pre_with_rmsnorm(
+                flat,
+                pre_buf,
+                nw_buf,
+                lin,
+                hidden_size=hidden_size,
+                eps=float(norm_eps),
+            )
+        ):
+            apply_bh = (
+                max(128, triton.next_power_of_2(hidden_size))
+                if single_pass_h
+                else min(512, max(64, triton.next_power_of_2(hidden_size)))
+            )
+            apply_warps = (16 if apply_bh >= 4096 else 8) if single_pass_h else 4
+            _apply_pre_and_norm_kernel[(tokens,)](
+                flat,
+                pre_buf,
+                nw_buf,
+                lin_scratch,
+                lin,
+                fp8_out,
+                lin,
+                0,
+                0,
+                lin,
+                0,
+                0,
+                float(norm_eps),
+                1.0,
+                float(fp8_scale or 1.0),
+                H=hidden_size,
+                K=k_dim,
+                BLOCK_H=apply_bh,
+                HAS_RMSNORM=norm_weight is not None,
+                HAS_RMSNORM_SCALE=False,
+                HAS_GROUP_FP8=False,
+                HAS_SIMPLE_FP8=has_fp8,
+                HAS_SF=False,
+                USE_UE8M0=False,
+                HAS_SHARED_SF=False,
+                SHARED_BLOCK_M=128,
+                SINGLE_PASS_H=single_pass_h,
+                num_warps=apply_warps,
+            )
 
     if has_fp8:
         return (
@@ -3130,19 +3246,29 @@ def mhc_fused_post_pre_fused(
             sq_precomputed = torch.empty(
                 (tokens,), device=res_flat.device, dtype=torch.float32
             )
-            _post_mix_token_sqrsum_kernel[(tokens,)](
+            if not try_tl_post_mix_token_sqrsum(
                 x_flat,
                 res_flat,
                 post_in,
                 comb_in,
                 new_res,
                 sq_precomputed,
-                H=hidden_size,
-                K=k_dim,
-                BLOCK_H=min(1024, max(64, triton.next_power_of_2(hidden_size))),
-                PRE_FROM_TRUNK=pre_from_trunk,
-                num_warps=4,
-            )
+                hidden_size=hidden_size,
+                pre_from_trunk=pre_from_trunk,
+            ):
+                _post_mix_token_sqrsum_kernel[(tokens,)](
+                    x_flat,
+                    res_flat,
+                    post_in,
+                    comb_in,
+                    new_res,
+                    sq_precomputed,
+                    H=hidden_size,
+                    K=k_dim,
+                    BLOCK_H=min(1024, max(64, triton.next_power_of_2(hidden_size))),
+                    PRE_FROM_TRUNK=pre_from_trunk,
+                    num_warps=4,
+                )
         else:
             residual_cur = mhc_post_mix_fused(
                 x_flat,
@@ -3183,42 +3309,53 @@ def mhc_fused_post_pre_fused(
             else lin_out
         )
         nw_buf = norm_weight.contiguous() if norm_weight is not None else lin_out
-        apply_bh = (
-            max(128, triton.next_power_of_2(hidden_size))
-            if single_pass_h
-            else min(512, max(64, triton.next_power_of_2(hidden_size)))
-        )
-        apply_warps = (16 if apply_bh >= 4096 else 8) if single_pass_h else 4
-        _apply_pre_and_norm_kernel[(tokens,)](
-            new_res,
-            pre_buf,
-            nw_buf,
-            lin_scratch,
-            lin_out,
-            lin_out,
-            lin_out,
-            0,
-            0,
-            lin_out,
-            0,
-            0,
-            float(norm_eps),
-            1.0,
-            1.0,
-            H=hidden_size,
-            K=k_dim,
-            BLOCK_H=apply_bh,
-            HAS_RMSNORM=norm_weight is not None,
-            HAS_RMSNORM_SCALE=False,
-            HAS_GROUP_FP8=False,
-            HAS_SIMPLE_FP8=False,
-            HAS_SF=False,
-            USE_UE8M0=False,
-            HAS_SHARED_SF=False,
-            SHARED_BLOCK_M=128,
-            SINGLE_PASS_H=single_pass_h,
-            num_warps=apply_warps,
-        )
+        if not (
+            norm_weight is not None
+            and try_tl_apply_pre_with_rmsnorm(
+                new_res,
+                pre_buf,
+                nw_buf,
+                lin_out,
+                hidden_size=hidden_size,
+                eps=float(norm_eps),
+            )
+        ):
+            apply_bh = (
+                max(128, triton.next_power_of_2(hidden_size))
+                if single_pass_h
+                else min(512, max(64, triton.next_power_of_2(hidden_size)))
+            )
+            apply_warps = (16 if apply_bh >= 4096 else 8) if single_pass_h else 4
+            _apply_pre_and_norm_kernel[(tokens,)](
+                new_res,
+                pre_buf,
+                nw_buf,
+                lin_scratch,
+                lin_out,
+                lin_out,
+                lin_out,
+                0,
+                0,
+                lin_out,
+                0,
+                0,
+                float(norm_eps),
+                1.0,
+                1.0,
+                H=hidden_size,
+                K=k_dim,
+                BLOCK_H=apply_bh,
+                HAS_RMSNORM=norm_weight is not None,
+                HAS_RMSNORM_SCALE=False,
+                HAS_GROUP_FP8=False,
+                HAS_SIMPLE_FP8=False,
+                HAS_SF=False,
+                USE_UE8M0=False,
+                HAS_SHARED_SF=False,
+                SHARED_BLOCK_M=128,
+                SINGLE_PASS_H=single_pass_h,
+                num_warps=apply_warps,
+            )
 
     return (
         new_res.reshape(*outer_shape, hc_mult, hidden_size),
@@ -3521,19 +3658,29 @@ def mega_mhc_fused(
             ns_sq_buf: Optional[torch.Tensor] = None
             if tokens >= 256 and modality_table is None:
                 ns_sq_buf = torch.empty((tokens,), device=x.device, dtype=torch.float32)
-                _post_mix_token_sqrsum_kernel[(tokens,)](
+                if not try_tl_post_mix_token_sqrsum(
                     x_c,
                     res_c,
                     post_c,
                     comb_c,
                     res_out.view(tokens, k_dim),
                     ns_sq_buf,
-                    H=hidden_size,
-                    K=k_dim,
-                    BLOCK_H=min(1024, max(64, triton.next_power_of_2(hidden_size))),
-                    PRE_FROM_TRUNK=False,
-                    num_warps=4,
-                )
+                    hidden_size=hidden_size,
+                    pre_from_trunk=False,
+                ):
+                    _post_mix_token_sqrsum_kernel[(tokens,)](
+                        x_c,
+                        res_c,
+                        post_c,
+                        comb_c,
+                        res_out.view(tokens, k_dim),
+                        ns_sq_buf,
+                        H=hidden_size,
+                        K=k_dim,
+                        BLOCK_H=min(1024, max(64, triton.next_power_of_2(hidden_size))),
+                        PRE_FROM_TRUNK=False,
+                        num_warps=4,
+                    )
             else:
                 packed_res = mhc_post_mix_fused(
                     x_c, res_c.view(tokens, hc_mult, hidden_size), post_c, comb_c
@@ -3571,42 +3718,57 @@ def mega_mhc_fused(
                 if (has_norm and not single_pass_h)
                 else y_out
             )
-            apply_bh = (
-                max(128, triton.next_power_of_2(hidden_size))
-                if single_pass_h
-                else min(512, max(64, triton.next_power_of_2(hidden_size)))
-            )
-            apply_warps = (16 if apply_bh >= 4096 else 8) if single_pass_h else 4
-            _apply_pre_and_norm_kernel[(tokens,)](
-                res_out.view(tokens, k_dim),
-                prev_out.view(tokens, hc_mult),
-                nw_c,
-                lin_buf,
-                y_out,
-                fp8_buf,
-                sf_target,
-                sf_stride_m,
-                sf_stride_k,
-                shared_target,
-                shared_stride_m,
-                shared_stride_k,
-                float(rmsnorm_eps),
-                float(rmsnorm_scale),
-                1.0,
-                H=hidden_size,
-                K=k_dim,
-                BLOCK_H=apply_bh,
-                HAS_RMSNORM=has_norm,
-                HAS_RMSNORM_SCALE=has_norm_scale,
-                HAS_GROUP_FP8=has_fp8,
-                HAS_SIMPLE_FP8=False,
-                HAS_SF=has_sf,
-                USE_UE8M0=use_ue8m0,
-                HAS_SHARED_SF=has_shared,
-                SHARED_BLOCK_M=resolved_shared_bm,
-                SINGLE_PASS_H=single_pass_h,
-                num_warps=apply_warps,
-            )
+            if not (
+                has_norm
+                and not has_norm_scale
+                and not has_fp8
+                and not has_sf
+                and not has_shared
+                and try_tl_apply_pre_with_rmsnorm(
+                    res_out.view(tokens, k_dim),
+                    prev_out.view(tokens, hc_mult),
+                    nw_c,
+                    y_out,
+                    hidden_size=hidden_size,
+                    eps=float(rmsnorm_eps),
+                )
+            ):
+                apply_bh = (
+                    max(128, triton.next_power_of_2(hidden_size))
+                    if single_pass_h
+                    else min(512, max(64, triton.next_power_of_2(hidden_size)))
+                )
+                apply_warps = (16 if apply_bh >= 4096 else 8) if single_pass_h else 4
+                _apply_pre_and_norm_kernel[(tokens,)](
+                    res_out.view(tokens, k_dim),
+                    prev_out.view(tokens, hc_mult),
+                    nw_c,
+                    lin_buf,
+                    y_out,
+                    fp8_buf,
+                    sf_target,
+                    sf_stride_m,
+                    sf_stride_k,
+                    shared_target,
+                    shared_stride_m,
+                    shared_stride_k,
+                    float(rmsnorm_eps),
+                    float(rmsnorm_scale),
+                    1.0,
+                    H=hidden_size,
+                    K=k_dim,
+                    BLOCK_H=apply_bh,
+                    HAS_RMSNORM=has_norm,
+                    HAS_RMSNORM_SCALE=has_norm_scale,
+                    HAS_GROUP_FP8=has_fp8,
+                    HAS_SIMPLE_FP8=False,
+                    HAS_SF=has_sf,
+                    USE_UE8M0=use_ue8m0,
+                    HAS_SHARED_SF=has_shared,
+                    SHARED_BLOCK_M=resolved_shared_bm,
+                    SINGLE_PASS_H=single_pass_h,
+                    num_warps=apply_warps,
+                )
 
     for produced, target in (
         (res_out, new_residual),
