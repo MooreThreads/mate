@@ -1452,94 +1452,111 @@ def sparse_attention_decode_fwd_scheduled_kernel_model1(
                             phase[0],
                         )
 
-                        for r in T.unroll(consumer0_rows_per_thread):
-                            row = c0_ldg_ty + r * consumer0_ldg_ty_count
-                            T.copy(quant_shared[row, 0:4], quant_u8_l[r, :])
+                        # BM16 helpers must use the same scale groups as the GEMM threads.
+                        if cache_format != "v4":
+                            dequantize_v41_panel(
+                                kv_shared_l,
+                                quant_shared,
+                                kv_reg_l,
+                                c0_ldg_ty,
+                                c0_ldg_tx,
+                                consumer0_rows_per_thread,
+                                consumer0_ldg_ty_count,
+                                0,
+                                (i_i >= dynamic_main_blocks)
+                                if extra_cache_format == "v41_fp4"
+                                else False,
+                            )
+                        else:
+                            for r in T.unroll(consumer0_rows_per_thread):
+                                row = c0_ldg_ty + r * consumer0_ldg_ty_count
+                                T.copy(quant_shared[row, 0:4], quant_u8_l[r, :])
 
-                        T.annotate_layout(
-                            {
-                                kv_shared_l[
-                                    :, :
-                                ]: tilelang.layout.make_sqmma_swizzled_layout(
-                                    kv_shared_l[:, :],
-                                    k_major=True,
-                                )
-                            },
-                            allow_reannotation=True,
-                            allow_buffer_region=True,
-                        )
+                            T.annotate_layout(
+                                {
+                                    kv_shared_l[
+                                        :, :
+                                    ]: tilelang.layout.make_sqmma_swizzled_layout(
+                                        kv_shared_l[:, :],
+                                        k_major=True,
+                                    )
+                                },
+                                allow_reannotation=True,
+                                allow_buffer_region=True,
+                            )
 
-                        for r in T.unroll(consumer0_rows_per_thread):
-                            for u in T.unroll(2):
-                                for v in T.vectorized(4):
-                                    row = c0_ldg_ty + r * consumer0_ldg_ty_count
-                                    kv_reg_l_bf16_load[r * 16 + u * 4 + v] = (
+                            for r in T.unroll(consumer0_rows_per_thread):
+                                for u in T.unroll(2):
+                                    for v in T.vectorized(4):
+                                        row = c0_ldg_ty + r * consumer0_ldg_ty_count
+                                        kv_reg_l_bf16_load[r * 16 + u * 4 + v] = (
+                                            kv_shared_l[
+                                                row,
+                                                64 * u + c0_ldg_tx * 8 + v,
+                                            ]
+                                        )
+                            T.lma_wait()
+                            for r in T.unroll(consumer0_rows_per_thread):
+                                for u in T.unroll(4):
+                                    quant_local_l[r, u] = T.reinterpret(
+                                        "float32",
+                                        T.Cast("int32", quant_u8_l[r, u]) << 23,
+                                    )
+                            for r in T.unroll(consumer0_rows_per_thread):
+                                for u in T.unroll(2):
+                                    for v in T.vectorized(8):
+                                        idx = r * 32 + u * 8 + v
+                                        kv_reg_l_fp16[idx] = kv_reg_l_fp8[idx]
+                            for r in T.unroll(consumer0_rows_per_thread):
+                                for u in T.unroll(2):
+                                    for v in T.vectorized(8):
+                                        idx = r * 32 + u * 8 + v
+                                        kv_reg_l[idx] = T.Cast(
+                                            dtype,
+                                            kv_reg_l_fp16[idx] * quant_local_l[r, u],
+                                        )
+                            for r in T.unroll(consumer0_rows_per_thread):
+                                for u in T.unroll(2):
+                                    for v in T.vectorized(8):
+                                        row = c0_ldg_ty + r * consumer0_ldg_ty_count
                                         kv_shared_l[
                                             row,
                                             64 * u + c0_ldg_tx * 8 + v,
-                                        ]
-                                    )
-                        T.lma_wait()
-                        for r in T.unroll(consumer0_rows_per_thread):
-                            for u in T.unroll(4):
-                                quant_local_l[r, u] = T.reinterpret(
-                                    "float32",
-                                    T.Cast("int32", quant_u8_l[r, u]) << 23,
-                                )
-                        for r in T.unroll(consumer0_rows_per_thread):
-                            for u in T.unroll(2):
-                                for v in T.vectorized(8):
-                                    idx = r * 32 + u * 8 + v
-                                    kv_reg_l_fp16[idx] = kv_reg_l_fp8[idx]
-                        for r in T.unroll(consumer0_rows_per_thread):
-                            for u in T.unroll(2):
-                                for v in T.vectorized(8):
-                                    idx = r * 32 + u * 8 + v
-                                    kv_reg_l[idx] = T.Cast(
-                                        dtype,
-                                        kv_reg_l_fp16[idx] * quant_local_l[r, u],
-                                    )
-                        for r in T.unroll(consumer0_rows_per_thread):
-                            for u in T.unroll(2):
-                                for v in T.vectorized(8):
-                                    row = c0_ldg_ty + r * consumer0_ldg_ty_count
-                                    kv_shared_l[
-                                        row,
-                                        64 * u + c0_ldg_tx * 8 + v,
-                                    ] = kv_reg_l[r * 32 + u * 8 + v]
-                        for r in T.unroll(consumer0_rows_per_thread):
-                            for u in T.unroll(2):
-                                for v in T.vectorized(4):
-                                    row = c0_ldg_ty + r * consumer0_ldg_ty_count
-                                    kv_reg_l_bf16_load[r * 16 + (u + 2) * 4 + v] = (
+                                        ] = kv_reg_l[r * 32 + u * 8 + v]
+                            for r in T.unroll(consumer0_rows_per_thread):
+                                for u in T.unroll(2):
+                                    for v in T.vectorized(4):
+                                        row = c0_ldg_ty + r * consumer0_ldg_ty_count
+                                        kv_reg_l_bf16_load[r * 16 + (u + 2) * 4 + v] = (
+                                            kv_shared_l[
+                                                row,
+                                                64 * (u + 2) + c0_ldg_tx * 8 + v,
+                                            ]
+                                        )
+                            T.lma_wait()
+                            for r in T.unroll(consumer0_rows_per_thread):
+                                for u in T.unroll(2):
+                                    for v in T.vectorized(8):
+                                        idx = r * 32 + (u + 2) * 8 + v
+                                        kv_reg_l_fp16[idx] = kv_reg_l_fp8[idx]
+                            for r in T.unroll(consumer0_rows_per_thread):
+                                for u in T.unroll(2):
+                                    for v in T.vectorized(8):
+                                        idx = r * 32 + (u + 2) * 8 + v
+                                        kv_reg_l[idx] = T.Cast(
+                                            dtype,
+                                            kv_reg_l_fp16[idx]
+                                            * quant_local_l[r, u + 2],
+                                        )
+                            for r in T.unroll(consumer0_rows_per_thread):
+                                for u in T.unroll(2):
+                                    for v in T.vectorized(8):
+                                        idx = r * 32 + (u + 2) * 8 + v
+                                        row = c0_ldg_ty + r * consumer0_ldg_ty_count
                                         kv_shared_l[
                                             row,
                                             64 * (u + 2) + c0_ldg_tx * 8 + v,
-                                        ]
-                                    )
-                        T.lma_wait()
-                        for r in T.unroll(consumer0_rows_per_thread):
-                            for u in T.unroll(2):
-                                for v in T.vectorized(8):
-                                    idx = r * 32 + (u + 2) * 8 + v
-                                    kv_reg_l_fp16[idx] = kv_reg_l_fp8[idx]
-                        for r in T.unroll(consumer0_rows_per_thread):
-                            for u in T.unroll(2):
-                                for v in T.vectorized(8):
-                                    idx = r * 32 + (u + 2) * 8 + v
-                                    kv_reg_l[idx] = T.Cast(
-                                        dtype,
-                                        kv_reg_l_fp16[idx] * quant_local_l[r, u + 2],
-                                    )
-                        for r in T.unroll(consumer0_rows_per_thread):
-                            for u in T.unroll(2):
-                                for v in T.vectorized(8):
-                                    idx = r * 32 + (u + 2) * 8 + v
-                                    row = c0_ldg_ty + r * consumer0_ldg_ty_count
-                                    kv_shared_l[
-                                        row,
-                                        64 * (u + 2) + c0_ldg_tx * 8 + v,
-                                    ] = kv_reg_l[idx]
+                                        ] = kv_reg_l[idx]
                         T.lma_wait()
                         T.barrier_arrive(bar_kv0_quant_ready[stage[0]])
                         T.barrier_arrive(bar_kv_mask_free[stage[0]])
