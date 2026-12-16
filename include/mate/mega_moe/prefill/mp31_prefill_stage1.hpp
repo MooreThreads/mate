@@ -91,6 +91,7 @@ template <uint32_t kNumMaxTokensPerRank,
           bool     kDispatchOnly      = false,
           bool     kComputeOnly       = false,
           uint32_t kNumOwnerCtas      = 4,
+          bool     kUseSwigluScale    = false,
           uint32_t kNumStages         = 2,
           uint32_t kNumMmaWarpSquads  = 4,
           uint32_t kNumExpertsPerRank = kNumExperts / kNumRanks,
@@ -171,18 +172,18 @@ __global__ __launch_bounds__(kNumThreads,
   constexpr int kAlignmentA = 32 / sizeof_bits_v<ElementA>;
   constexpr int kAlignmentB = 32 / sizeof_bits_v<ElementB>;
   using CollectiveMma       = typename mutlass::gemm::collective::CollectiveBuilder<mutlass::arch::Mp31,
-                                                                                    mutlass::arch::OpClassTensorOp,
-                                                                                    ElementA,
-                                                                                    StrideA,
-                                                                                    kAlignmentA,
-                                                                                    ElementB,
-                                                                                    StrideB,
-                                                                                    kAlignmentB,
-                                                                                    ElementAccumulator,
-                                                                                    TileShape,
-                                                                                    Shape<_1, _1, _1>,
-                                                                                    Int<kNumStages>,
-                                                                                    mutlass::gemm::KernelTme>::CollectiveOp;
+                                                                              mutlass::arch::OpClassTensorOp,
+                                                                              ElementA,
+                                                                              StrideA,
+                                                                              kAlignmentA,
+                                                                              ElementB,
+                                                                              StrideB,
+                                                                              kAlignmentB,
+                                                                              ElementAccumulator,
+                                                                              TileShape,
+                                                                              Shape<_1, _1, _1>,
+                                                                              Int<kNumStages>,
+                                                                              mutlass::gemm::KernelTme>::CollectiveOp;
   using TiledMma            = typename CollectiveMma::TiledMma;
   using SmemLayoutA         = typename CollectiveMma::SmemLayoutA;
   using SmemLayoutB         = typename CollectiveMma::SmemLayoutB;
@@ -755,11 +756,11 @@ __global__ __launch_bounds__(kNumThreads,
           using ScaleATensor = decltype(tCrScaleA);
           using ScaleBTensor = decltype(tCrScaleB);
           using IterAccum    = ::mate::deep_gemm::ScalingAccumulationIterative<typename AccumTensor::engine_type,
-                                                                               typename AccumTensor::layout_type,
-                                                                               typename ScaleATensor::engine_type,
-                                                                               typename ScaleATensor::layout_type,
-                                                                               typename ScaleBTensor::engine_type,
-                                                                               typename ScaleBTensor::layout_type>;
+                                                                            typename AccumTensor::layout_type,
+                                                                            typename ScaleATensor::engine_type,
+                                                                            typename ScaleATensor::layout_type,
+                                                                            typename ScaleBTensor::engine_type,
+                                                                            typename ScaleBTensor::layout_type>;
           const uint32_t mma_per_iter = static_cast<uint32_t>(size<2>(tCrA));
           IterAccum      accumulation(rAcc, mma_per_iter, mma_per_iter, tCrScaleA, tCrScaleB);
           accumulation.initializeA(scale_copy_a, tCgScaleA0, tCrScaleA);
@@ -895,22 +896,26 @@ __global__ __launch_bounds__(kNumThreads,
                       gate_bf16 = ElementD(fminf(static_cast<float>(gate_bf16), activation_clamp));
                       up        = fminf(fmaxf(up, -activation_clamp), activation_clamp);
                     }
+                    if constexpr (kUseSwigluScale) {
+                      up += activation_linear_beta;
+                    }
                     gate_values[i] = static_cast<float>(gate_bf16);
                     up_values[i]   = up;
                   }
                   const float4 gate       = make_float4(gate_values[0], gate_values[1], gate_values[2], gate_values[3]);
                   const float4 up         = make_float4(up_values[0], up_values[1], up_values[2], up_values[3]);
-                  float4       gate_act   = mul(gate, mp31::activation_sigmoid_bst4(gate));
+                  const float4 sig_in     = kUseSwigluScale ? mul(activation_beta, gate) : gate;
+                  float4       gate_act   = mul(gate, mp31::activation_sigmoid_bst4(sig_in));
                   gate_act.x              = static_cast<float>(ElementD(gate_act.x));
                   gate_act.y              = static_cast<float>(ElementD(gate_act.y));
                   gate_act.z              = static_cast<float>(ElementD(gate_act.z));
                   gate_act.w              = static_cast<float>(ElementD(gate_act.w));
                   const float4 output     = mul(up, gate_act);
                   const float  outputs[4] = {
-                      static_cast<float>(ElementD(output.x)),
-                      static_cast<float>(ElementD(output.y)),
-                      static_cast<float>(ElementD(output.z)),
-                      static_cast<float>(ElementD(output.w)),
+                       static_cast<float>(ElementD(output.x)),
+                       static_cast<float>(ElementD(output.y)),
+                       static_cast<float>(ElementD(output.z)),
+                       static_cast<float>(ElementD(output.w)),
                   };
                   MUTE_UNROLL
                   for (int i = 0; i < 4; ++i) {

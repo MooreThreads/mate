@@ -139,6 +139,11 @@ def _silu_and_mul_post_quant_kernel(
     size_n,
     fp8_max,
     fp8_min,
+    activation_clamp,
+    activation_alpha,
+    activation_beta,
+    HAS_CLAMP: tl.constexpr,
+    HAS_SCALE: tl.constexpr,
     BLOCK_N: tl.constexpr,
     NUM_STAGE: tl.constexpr,
 ):
@@ -160,19 +165,33 @@ def _silu_and_mul_post_quant_kernel(
     for token_index in tl.range(
         token_id, token_num_cur_expert, block_num_per_expert, num_stages=NUM_STAGE
     ):
-        gate = tl.load(
+        gate_bf16 = tl.load(
             input_ptr_offs + token_index * stride_input_1,
             mask=offs_in_d < size_n,
             other=0.0,
-        ).to(tl.float32)
-        up = tl.load(
+        )
+        up_bf16 = tl.load(
             input_ptr_offs + token_index * stride_input_1 + size_n,
             mask=offs_in_d < size_n,
             other=0.0,
         )
-        gate = gate / (1 + tl.exp(-gate))
-        gate = gate.to(input_ptr.dtype.element_ty)
-        gate_up = up * gate
+        gate = gate_bf16.to(tl.float32)
+        up = up_bf16.to(tl.float32)
+        if HAS_CLAMP:
+            gate = (
+                tl.minimum(gate, activation_clamp)
+                .to(input_ptr.dtype.element_ty)
+                .to(tl.float32)
+            )
+            up = tl.clamp(up, -activation_clamp, activation_clamp)
+        if HAS_SCALE:
+            up = up + activation_beta
+            sig_in = activation_alpha * gate
+        else:
+            sig_in = gate
+        gate = gate / (1 + tl.exp(-sig_in))
+        gate = gate.to(input_ptr.dtype.element_ty).to(tl.float32)
+        gate_up = (up * gate).to(input_ptr.dtype.element_ty)
         output_s = tl.maximum(tl.max(tl.abs(gate_up)), 1e-10) / fp8_max
         output_q = tl.clamp(gate_up / output_s, fp8_min, fp8_max).to(
             output_ptr.dtype.element_ty
@@ -188,6 +207,9 @@ def _silu_and_mul_post_quant_kernel(
 def sglang_deep_ep_style_swiglu_quantize_fp8(
     gateup: torch.Tensor,
     masked_m: torch.Tensor,
+    activation_clamp: float | None = None,
+    activation_alpha: float | None = None,
+    activation_beta: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     intermediate_hidden = gateup.size(2) // 2
     out_fp8 = torch.empty(
@@ -203,6 +225,10 @@ def sglang_deep_ep_style_swiglu_quantize_fp8(
     block_num_per_expert = 64 if gateup.size(0) < 4 else 32
     block_n = 128
     finfo = torch.finfo(torch.float8_e4m3fn)
+    has_clamp = activation_clamp is not None and activation_clamp >= 0.0
+    has_scale = (activation_alpha is not None and float(activation_alpha) != 1.0) or (
+        activation_beta is not None and float(activation_beta) != 0.0
+    )
     _silu_and_mul_post_quant_kernel[
         (
             triton.cdiv(intermediate_hidden, block_n),
@@ -220,6 +246,11 @@ def sglang_deep_ep_style_swiglu_quantize_fp8(
         intermediate_hidden,
         finfo.max,
         -finfo.max,
+        float(activation_clamp) if has_clamp else -1.0,
+        float(activation_alpha) if activation_alpha is not None else 1.0,
+        float(activation_beta) if activation_beta is not None else 0.0,
+        HAS_CLAMP=has_clamp,
+        HAS_SCALE=has_scale,
         BLOCK_N=block_n,
         NUM_STAGE=6,
         num_warps=1,
@@ -242,8 +273,8 @@ def _python_low_latency_combine_kernel(
 ):
     assert hidden % 8 == 0
     num_tokens = T.dynamic("num_tokens")
-    threads = 512
     values_per_thread = 8
+    threads = min(512, hidden // values_per_thread)
 
     @T.prim_func
     def kernel(
@@ -471,6 +502,9 @@ def run_python_dispatch_deepgemm_reference(
     l2_weights: tuple[torch.Tensor, torch.Tensor],
     num_max_dispatch_tokens_per_rank: int,
     num_experts: int,
+    activation_clamp: float | None = None,
+    activation_alpha: float | None = None,
+    activation_beta: float | None = None,
 ) -> torch.Tensor:
     num_tokens, hidden = x_fp8.shape
     num_ranks = group.size()
@@ -513,7 +547,11 @@ def run_python_dispatch_deepgemm_reference(
     )
 
     down_input, down_input_scale = sglang_deep_ep_style_swiglu_quantize_fp8(
-        gateup_output, masked_m
+        gateup_output,
+        masked_m,
+        activation_clamp=activation_clamp,
+        activation_alpha=activation_alpha,
+        activation_beta=activation_beta,
     )
     del gateup_output
 
@@ -695,6 +733,8 @@ def _worker(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             sym_buffer=sym_buffer,
             cumulative_local_expert_recv_stats=None,
             activation_clamp=args.activation_clamp,
+            activation_alpha=getattr(args, "activation_alpha", None),
+            activation_beta=getattr(args, "activation_beta", None),
             fast_math=bool(args.fast_math),
         )
         torch.musa.synchronize()
@@ -718,6 +758,9 @@ def _worker(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             l2_weights=l2_weights,
             num_max_dispatch_tokens_per_rank=num_tokens,
             num_experts=num_experts,
+            activation_clamp=args.activation_clamp,
+            activation_alpha=getattr(args, "activation_alpha", None),
+            activation_beta=getattr(args, "activation_beta", None),
         )
         torch.musa.synchronize()
         dist.barrier(group=group)
@@ -809,6 +852,132 @@ def _validate_pytest_args(args: argparse.Namespace, device_count: int) -> None:
         )
 
 
+def _swiglu7_fp8_fp4_worker(
+    local_rank: int, num_local_ranks: int, args: argparse.Namespace
+) -> None:
+    os.environ["NVSHMEM_IBGDA_NIC_HANDLER"] = "cpu"
+    rank_idx, num_ranks, group = init_dist(local_rank, num_local_ranks)
+    torch.manual_seed(1234 + rank_idx)
+
+    sym_buffer = None
+    try:
+        hidden = args.hidden
+        intermediate_hidden = args.intermediate_hidden
+        num_experts = args.num_experts
+        num_topk = args.num_topk
+        num_experts_per_rank = num_experts // num_ranks
+        max_tokens = 256
+
+        dispatch_simulator = PythonLowLatencyDispatchSimulator(
+            group, max_tokens, hidden, num_experts
+        )
+        sym_buffer = deep_gemm.get_symm_buffer_for_mega_moe(
+            group,
+            num_experts,
+            max_tokens,
+            num_topk,
+            hidden,
+            intermediate_hidden,
+            num_shared_experts=0,
+            mma_type="fp8xfp8",
+        )
+
+        x_bf16 = (
+            torch.randn((max_tokens, hidden), dtype=torch.bfloat16, device="musa") * 0.5
+        )
+        scores = torch.randn(
+            (max_tokens, num_experts), dtype=torch.float32, device="musa"
+        )
+        topk_weights, topk_idx = torch.topk(
+            scores, num_topk, dim=-1, largest=True, sorted=False
+        )
+        x_fp8, x_sf = deep_ep_style_per_token_cast_to_fp8_tilelang(x_bf16.contiguous())
+
+        l1_fp8, l1_sf = [], []
+        l2_fp8, l2_sf = [], []
+        for _ in range(num_experts_per_rank):
+            w1 = (
+                torch.rand(
+                    (intermediate_hidden * 2, hidden),
+                    dtype=torch.bfloat16,
+                    device="musa",
+                )
+                * 2
+                - 1
+            ).to(torch.bfloat16)
+            q1, s1 = per_block_cast_to_fp8(w1)
+            l1_fp8.append(q1)
+            l1_sf.append(s1)
+            w2 = (
+                torch.rand(
+                    (hidden, intermediate_hidden),
+                    dtype=torch.bfloat16,
+                    device="musa",
+                )
+                * 2
+                - 1
+            ).to(torch.bfloat16)
+            q2, s2 = per_block_cast_to_fp8(w2)
+            l2_fp8.append(q2)
+            l2_sf.append(s2)
+        l1_weights = (
+            torch.stack(l1_fp8).contiguous(),
+            torch.stack(l1_sf).contiguous(),
+        )
+        l2_weights = (
+            torch.stack(l2_fp8).contiguous(),
+            torch.stack(l2_sf).contiguous(),
+        )
+        t_l1, t_l2 = deep_gemm.transform_weights_for_mega_moe(l1_weights, l2_weights)
+
+        # Exercise both decode (T=8) and prefill (T=129) via fp8_fp4_mega_moe + SwiGLU7
+        for num_tokens in (8, 129):
+            sym_buffer.x[:num_tokens].copy_(x_fp8[:num_tokens])
+            sym_buffer.x_sf[:num_tokens].copy_(x_sf[:num_tokens])
+            sym_buffer.topk_idx[:num_tokens].copy_(topk_idx[:num_tokens])
+            sym_buffer.topk_weights[:num_tokens].copy_(topk_weights[:num_tokens])
+
+            y = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device="musa")
+            deep_gemm.fp8_fp4_mega_moe(
+                y=y,
+                l1_weights=t_l1,
+                l2_weights=t_l2,
+                sym_buffer=sym_buffer,
+                activation="swiglu",
+                activation_clamp=7.0,
+                activation_alpha=1.702,
+                activation_beta=1.0,
+            )
+            torch.musa.synchronize()
+            dist.barrier(group=group)
+
+            y_ref = run_python_dispatch_deepgemm_reference(
+                group=group,
+                dispatch_simulator=dispatch_simulator,
+                x_fp8=x_fp8[:num_tokens].contiguous(),
+                x_scale=x_sf[:num_tokens].contiguous(),
+                topk_idx=topk_idx[:num_tokens].long(),
+                topk_weights=topk_weights[:num_tokens],
+                l1_weights=l1_weights,
+                l2_weights=l2_weights,
+                num_max_dispatch_tokens_per_rank=num_tokens,
+                num_experts=num_experts,
+                activation_clamp=7.0,
+                activation_alpha=1.702,
+                activation_beta=1.0,
+            )
+            torch.musa.synchronize()
+            dist.barrier(group=group)
+            torch.testing.assert_close(y.float(), y_ref.float(), atol=0.5, rtol=2e-2)
+    finally:
+        torch.musa.synchronize()
+        dist.barrier(group=group)
+        if sym_buffer is not None:
+            sym_buffer.destroy()
+        dist.destroy_process_group(group)
+        dist.destroy_process_group()
+
+
 @supported_musa_compute_capability([31])
 def test_mate_mega_moe_deepep_deepgemm_exact_and_profile():
     pytest.importorskip("torch_musa")
@@ -820,6 +989,20 @@ def test_mate_mega_moe_deepep_deepgemm_exact_and_profile():
     torch.multiprocessing.spawn(
         _worker, args=(args.num_processes, args), nprocs=args.num_processes
     )
+
+
+@supported_musa_compute_capability([31])
+def test_mate_mega_moe_fp8_fp4_entrypoint_and_swiglu7():
+    pytest.importorskip("torch_musa")
+    pytest.importorskip("tilelang")
+    _get_available_musa_device_count()
+    args = argparse.Namespace(
+        hidden=4096,
+        intermediate_hidden=512,
+        num_experts=8,
+        num_topk=2,
+    )
+    torch.multiprocessing.spawn(_swiglu7_fp8_fp4_worker, args=(1, args), nprocs=1)
 
 
 if __name__ == "__main__":

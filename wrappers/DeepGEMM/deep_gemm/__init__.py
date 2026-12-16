@@ -35,6 +35,7 @@ from .interface import (
     m_grouped_fp8_fp4_gemm_nt_masked,
     m_grouped_fp8_gemm_nn_contiguous,
     m_grouped_fp8_gemm_nt_contiguous,
+    m_grouped_fp8_gemm_nt_contiguous_swiglu,
     m_grouped_fp8_gemm_nt_masked,
     k_grouped_bf16_gemm_tn_contiguous,
     tf32_hc_prenorm_gemm,
@@ -62,6 +63,67 @@ from .utils import set_tc_util as set_tc_util
 from .utils import (
     transform_sf_into_required_layout as transform_sf_into_required_layout,
 )
+
+# Optional re-export so older installed MATE builds remain importable.
+_MEGA_MOE_NAMES = (
+    "SymmBuffer",
+    "MegaMoESymmBuffer",
+    "MegaMoEPrefillSymmBuffer",
+    "PrefillSymmBuffer",
+    "bf16_mega_gate",
+    "check_mega_gate_support",
+    "get_bf16_mega_gate_config",
+    "get_mega_gate_capabilities",
+    "is_mega_gate_available",
+    "mega_mhc",
+    "mhc_fused_post_pre",
+    "check_mega_mhc_support",
+    "get_mega_mhc_capabilities",
+    "is_mega_mhc_available",
+    "fp8_fp4_mega_moe",
+    "fp8_fp8_mega_moe",
+    "check_mega_moe_support",
+    "get_block_m_for_mega_moe",
+    "get_mega_moe_capabilities",
+    "get_symm_buffer_for_mega_moe",
+    "get_token_alignment_for_mega_moe",
+    "is_mega_moe_available",
+    "transform_weights_for_mega_moe",
+)
+try:
+    from mate.mega_gate import (
+        bf16_mega_gate as bf16_mega_gate,
+        check_mega_gate_support as check_mega_gate_support,
+        get_bf16_mega_gate_config as get_bf16_mega_gate_config,
+        get_mega_gate_capabilities as get_mega_gate_capabilities,
+        is_mega_gate_available as is_mega_gate_available,
+    )
+    from mate.mega_mhc import (
+        check_mega_mhc_support as check_mega_mhc_support,
+        get_mega_mhc_capabilities as get_mega_mhc_capabilities,
+        is_mega_mhc_available as is_mega_mhc_available,
+        mega_mhc as mega_mhc,
+        mhc_fused_post_pre as mhc_fused_post_pre,
+    )
+    from mate.mega_moe import (
+        MegaMoEPrefillSymmBuffer as MegaMoEPrefillSymmBuffer,
+        MegaMoESymmBuffer as MegaMoESymmBuffer,
+        PrefillSymmBuffer as PrefillSymmBuffer,
+        SymmBuffer as SymmBuffer,
+        check_mega_moe_support as check_mega_moe_support,
+        fp8_fp4_mega_moe as fp8_fp4_mega_moe,
+        fp8_fp8_mega_moe as fp8_fp8_mega_moe,
+        get_block_m_for_mega_moe as get_block_m_for_mega_moe,
+        get_mega_moe_capabilities as get_mega_moe_capabilities,
+        get_symm_buffer_for_mega_moe as get_symm_buffer_for_mega_moe,
+        get_token_alignment_for_mega_moe as get_token_alignment_for_mega_moe,
+        is_mega_moe_available as is_mega_moe_available,
+        transform_weights_for_mega_moe as transform_weights_for_mega_moe,
+    )
+except ImportError:  # pragma: no cover - MATE without the Mega MoE family
+    pass
+
+_MEGA_MOE_EXPORTS = [name for name in _MEGA_MOE_NAMES if name in globals()]
 
 try:
     from ._build_meta import __git_version__ as __git_version__
@@ -127,6 +189,7 @@ __all__ = [
     "m_grouped_fp8_fp4_gemm_nt_masked",
     "m_grouped_fp8_gemm_nn_contiguous",
     "m_grouped_fp8_gemm_nt_contiguous",
+    "m_grouped_fp8_gemm_nt_contiguous_swiglu",
     "m_grouped_fp8_gemm_nt_masked",
     "k_grouped_bf16_gemm_tn_contiguous",
     "k_grouped_fp8_gemm_nt_contiguous",
@@ -146,6 +209,8 @@ __all__ = [
     "get_paged_mqa_logits_metadata",
     "fp8_paged_mqa_logits",
     "fp8_mqa_logits",
+    # MegaMoE
+    *_MEGA_MOE_EXPORTS,
     # legacy aliases
     "fp8_m_grouped_gemm_nt_masked",
     "bf16_m_grouped_gemm_nt_masked",

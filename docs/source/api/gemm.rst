@@ -33,6 +33,7 @@ epilogue scale, ``a_quant_recipe=(1, -1)``, and
 ``b_quant_recipe=(1, 32)`` with the MUBIN backend.
 
 .. autofunction:: ragged_m_moe_gemm_8bit
+.. autofunction:: ragged_m_moe_gemm_swiglu_8bit
 .. autofunction:: ragged_m_moe_gemm_16bit
 .. autofunction:: ragged_k_moe_gemm_8bit
 .. autofunction:: ragged_k_moe_gemm_16bit

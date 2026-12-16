@@ -10,6 +10,7 @@ from mate.deep_gemm import (
     fp8_paged_mqa_logits as mate_fp8_paged_mqa_logits,
     get_paged_mqa_logits_metadata as mate_get_paged_mqa_logits_metadata,
     m_grouped_fp8_gemm_nn_contiguous as mate_m_grouped_fp8_gemm_nn_contiguous,
+    m_grouped_fp8_gemm_nt_contiguous_swiglu as mate_m_grouped_fp8_gemm_nt_contiguous_swiglu,
     tf32_hc_prenorm_gemm as mate_tf32_hc_prenorm_gemm,
 )
 from mate.gemm import (
@@ -299,6 +300,34 @@ def m_grouped_fp8_gemm_nn_contiguous(
         disable_ue8m0_cast=disable_ue8m0_cast,
         alignment_m=alignment_m,
         backend=backend,
+    )
+
+
+def m_grouped_fp8_gemm_nt_contiguous_swiglu(
+    a: Tuple[torch.Tensor, torch.Tensor],
+    b: Tuple[torch.Tensor, torch.Tensor],
+    d: Tuple[torch.Tensor, torch.Tensor],
+    expert_counts: torch.Tensor,
+    recipe: Optional[Tuple[int, int, int]] = None,
+    compiled_dims: str = "nk",
+    disable_ue8m0_cast: bool = True,
+    swiglu_alpha: float = 1.0,
+    swiglu_beta: float = 0.0,
+    swiglu_limit: Optional[float] = None,
+    num_mp: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    return mate_m_grouped_fp8_gemm_nt_contiguous_swiglu(
+        a,
+        b,
+        d,
+        expert_counts,
+        recipe=recipe,
+        compiled_dims=compiled_dims,
+        disable_ue8m0_cast=disable_ue8m0_cast,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_beta=swiglu_beta,
+        swiglu_limit=swiglu_limit,
+        num_mp=num_mp,
     )
 
 

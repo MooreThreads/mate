@@ -227,17 +227,21 @@ def gen_fp8_fp8_mega_moe_stage1_spec(
     *,
     activation: str = "swiglu",
     use_situ_linear: bool = False,
+    use_swiglu_scale: bool = False,
 ) -> JitSpec:
     kernel_config = _normalize_config(config)
     activation = _normalize_activation(activation)
     use_situ_linear = bool(use_situ_linear and activation == "situ")
+    use_swiglu_scale = bool(use_swiglu_scale and activation == "swiglu")
+    sw_tag = "_swscale1" if use_swiglu_scale else ""
     dispatch_name = _dispatch_name(
-        f"mp{kernel_config.cc}_fp8_fp8_stage1_act{activation}_lin{int(use_situ_linear)}_v4",
+        f"mp{kernel_config.cc}_fp8_fp8_stage1_act{activation}_lin{int(use_situ_linear)}{sw_tag}_v5",
         kernel_config,
     )
     render_config = _stage1_render_config(kernel_config)
     render_config["use_situ"] = activation == "situ"
     render_config["use_situ_linear"] = use_situ_linear
+    render_config["use_swiglu_scale"] = use_swiglu_scale
     return _build_spec(dispatch_name, "fp8_fp8_decode_stage1_kern.j2", render_config)
 
 
@@ -260,9 +264,13 @@ def _load_stage1_module(
     config: MegaMoEKernelConfig,
     activation: str,
     use_situ_linear: bool,
+    use_swiglu_scale: bool = False,
 ):
     return gen_fp8_fp8_mega_moe_stage1_spec(
-        config, activation=activation, use_situ_linear=use_situ_linear
+        config,
+        activation=activation,
+        use_situ_linear=use_situ_linear,
+        use_swiglu_scale=use_swiglu_scale,
     ).build_and_load()
 
 
@@ -278,16 +286,21 @@ def get_fp8_fp8_mega_moe_stage1_module(
     *,
     activation: str = "swiglu",
     use_situ_linear: bool = False,
+    use_swiglu_scale: bool = False,
 ):
     kernel_config = _normalize_config(config)
     activation = _normalize_activation(activation)
     use_situ_linear = bool(use_situ_linear and activation == "situ")
+    use_swiglu_scale = bool(use_swiglu_scale and activation == "swiglu")
+    sw_tag = "_swscale1" if use_swiglu_scale else ""
     return (
         _dispatch_name(
-            f"mp{kernel_config.cc}_fp8_fp8_stage1_act{activation}_lin{int(use_situ_linear)}_v4",
+            f"mp{kernel_config.cc}_fp8_fp8_stage1_act{activation}_lin{int(use_situ_linear)}{sw_tag}_v5",
             kernel_config,
         ),
-        _load_stage1_module(kernel_config, activation, use_situ_linear),
+        _load_stage1_module(
+            kernel_config, activation, use_situ_linear, use_swiglu_scale
+        ),
     )
 
 
