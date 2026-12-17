@@ -271,6 +271,66 @@
         }
       ],
       "detail_pages": []
+    },
+    {
+      "name": "MP31 Custom Kernels",
+      "summary_sources": [
+        {
+          "kind": "module_mate_api",
+          "path": "mate/mp31_kernels/fp8_gemm.py"
+        },
+        {
+          "kind": "module_mate_api",
+          "path": "mate/mp31_kernels/bf16_gemm.py"
+        },
+        {
+          "kind": "module_mate_api",
+          "path": "mate/mp31_kernels/grouped_gemm.py"
+        },
+        {
+          "kind": "module_mate_api",
+          "path": "mate/mp31_kernels/bsa.py"
+        },
+        {
+          "kind": "module_mate_api",
+          "path": "mate/mp31_kernels/fa128_bwd.py"
+        },
+        {
+          "kind": "module_mate_api",
+          "path": "mate/mp31_kernels/fa256_bwd.py"
+        }
+      ],
+      "detail_pages": [
+        {
+          "path": "docs/source/api/mp31_kernels.rst",
+          "sources": [
+            {
+              "kind": "module_mate_api",
+              "path": "mate/mp31_kernels/fp8_gemm.py"
+            },
+            {
+              "kind": "module_mate_api",
+              "path": "mate/mp31_kernels/bf16_gemm.py"
+            },
+            {
+              "kind": "module_mate_api",
+              "path": "mate/mp31_kernels/grouped_gemm.py"
+            },
+            {
+              "kind": "module_mate_api",
+              "path": "mate/mp31_kernels/bsa.py"
+            },
+            {
+              "kind": "module_mate_api",
+              "path": "mate/mp31_kernels/fa128_bwd.py"
+            },
+            {
+              "kind": "module_mate_api",
+              "path": "mate/mp31_kernels/fa256_bwd.py"
+            }
+          ]
+        }
+      ]
     }
   ]
 }

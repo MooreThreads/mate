@@ -1,0 +1,496 @@
+#pragma once
+
+#include <musa_runtime.h>
+#include <mutlass/fast_math.h>
+#include <mutlass/mutlass.h>
+#include <mutlass/numeric_conversion.h>
+
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <mute/arch/copy_mp31_tme.hpp>
+#include <mute/arch/simd_mp31.hpp>
+#include <mute/tensor.hpp>
+#include <mutlass/arch/barrier.hpp>
+#include <mutlass/gemm/collective/collective_builder.hpp>
+#include <mutlass/kernel_hardware_info.hpp>
+#include <type_traits>
+
+#if (defined(__MUSA_ARCH__) && (__MUSA_ARCH__ == 310))
+#define BSA_MP31_ENABLED
+#endif
+
+namespace bsa_mp31 {
+
+using namespace mute;
+
+constexpr float kLog2e = 1.44269504088896340736f;
+constexpr float kLn2   = 0.69314718055994530942f;
+
+// -----------------------------------------------------------------------------
+// MP31 SQMMA warp-squad synchronization
+// -----------------------------------------------------------------------------
+template <int N = 0>
+MUTE_HOST_DEVICE void warpsquad_wait() {
+#if defined(BSA_MP31_ENABLED)
+  static_assert(N <= 2);
+  __musa_tce_wait_group(N);
+#endif
+}
+
+MUTE_HOST_DEVICE void warpsquad_commit_batch() {
+#if defined(BSA_MP31_ENABLED)
+  __musa_tce_commit_group();
+#endif
+}
+
+// -----------------------------------------------------------------------------
+// Layout & type conversion utilities (self-contained on MUTLASS/MuTe)
+// -----------------------------------------------------------------------------
+template <class Threshold, class Source, class Reference>
+MUTE_HOST_DEVICE constexpr auto layout_separate(Threshold const& thr, Source const& src, Reference const& ref) {
+  auto lt = filter(transform_layout(src, ref, [&](auto const& s, auto const& r) {
+    if constexpr (decltype(r < thr)::value) {
+      return s;
+    } else {
+      return make_layout(_1{}, _0{});
+    }
+  }));
+
+  auto ge = filter(transform_layout(src, ref, [&](auto const& s, auto const& r) {
+    if constexpr (decltype(r >= thr)::value) {
+      return s;
+    } else {
+      return make_layout(_1{}, _0{});
+    }
+  }));
+  return make_tuple(lt, ge);
+}
+
+template <class TiledMma, class Acc>
+MUTE_HOST_DEVICE constexpr auto layout_acc_mn(TiledMma const& tiled_mma, Acc const& acc) {
+  auto [V_M, V_N] =
+      layout_separate(get<0>(typename TiledMma::Shape_MNK{}), get<0>(acc), stride<1>(typename TiledMma::LayoutC_TV{}));
+  return make_layout(make_layout(V_M, get<1>(acc)), make_layout(V_N, get<2>(acc)));
+}
+
+template <class TiledMma>
+MUTE_HOST_DEVICE constexpr auto reduction_target_n(TiledMma const& tiled_mma) {
+  auto separated = layout_separate(get<0>(typename TiledMma::Shape_MNK{}),
+                                   make_layout(shape<0>(typename TiledMma::LayoutC_TV{})),
+                                   stride<0>(typename TiledMma::LayoutC_TV{}));
+  return get<1>(separated);
+}
+
+template <template <class MmaAtom, class AtomMNK, class DefaultPermutation> class MmaPrimitive,
+          class MmaAtom,
+          class AtomMNK,
+          class DefaultPermutation,
+          class PermutationMNK>
+MUTE_HOST_DEVICE constexpr auto convert_to_permuted_mma(MmaPrimitive<MmaAtom, AtomMNK, DefaultPermutation> const&,
+                                                        PermutationMNK const&) {
+  return TiledMMA<MmaAtom, AtomMNK, PermutationMNK>{};
+}
+
+template <int FragmentSize_ = -1, class EngineSrc, typename Layout, class EngineDst>
+MUTE_DEVICE void convert_type(Tensor<EngineSrc, Layout> const& src, Tensor<EngineDst, Layout>& dst) {
+  using SrcType = typename EngineSrc::value_type;
+  using DstType = typename EngineDst::value_type;
+
+  static constexpr int FragmentSize = [&] {
+    if constexpr (FragmentSize_ > 0) {
+      return FragmentSize_;
+    } else {
+      return sizeof(SrcType) > sizeof(DstType) ? sizeof(SrcType) / sizeof(DstType) : sizeof(DstType) / sizeof(SrcType);
+    }
+  }();
+
+  static_assert(MUTE_STATIC_V(size(src)) % FragmentSize == 0, "Fragment size does not vectorize properly");
+
+  Tensor src_frg = recast<mutlass::Array<SrcType, FragmentSize> const>(src);
+  Tensor dst_frg = recast<mutlass::Array<DstType, FragmentSize>>(dst);
+  static_assert(size(src_frg) == size(dst_frg));
+
+  mutlass::NumericArrayConverter<DstType, SrcType, FragmentSize, mutlass::FloatRoundStyle::round_to_nearest> convert_op;
+
+  MUTE_UNROLL
+  for (int i = 0; i < size(src_frg); ++i) {
+    dst_frg(i) = convert_op(src_frg(i));
+  }
+}
+
+// -----------------------------------------------------------------------------
+// MP31 TME Load Key Permute Builder (aligns QK MMA output with 128-bit R2S P store)
+// For BF16/FP16 TileN=64: VectorBits=128 -> Fragment=8, MmaAtomN=8, Granularity=64, Repeats=1.
+// -----------------------------------------------------------------------------
+template <class Element,
+          class CanonicalSmemLayout,
+          class StrideK_,
+          TME::CacheHint InnerHint  = TME::CacheHint::CACHE_NORMAL,
+          TME::CacheHint OuterHint  = TME::CacheHint::CACHE_NORMAL,
+          int            VectorBits = 128>
+struct Mp31KeyLoadPermuteBuilder {
+  static constexpr int MmaAtomN    = 8;
+  static constexpr int Fragment    = VectorBits / sizeof_bits_v<Element>;
+  static constexpr int Granularity = MmaAtomN * Fragment;
+
+  using FragmentType = mute::uint_bit_t<VectorBits>;
+  using IndexType    = mute::remove_cvref_t<decltype(get<0>(StrideK_{}))>;
+
+  static constexpr int SmemTileN  = size<0>(CanonicalSmemLayout{});
+  static constexpr int SmemTileK  = size<1>(CanonicalSmemLayout{});
+  static constexpr int SmemStages = size<2>(CanonicalSmemLayout{});
+  static constexpr int Repeats    = SmemTileN / Granularity;
+
+  static_assert(SmemTileN % Granularity == 0);
+  static_assert(Repeats == 1, "BlockFit requires SmemTileN == MmaAtomN * Fragment (64 for 128b BF16/FP16).");
+
+  using MmaPermuteTile =
+      decltype(filter(make_ordered_layout(Shape<Int<MmaAtomN>, Int<Fragment>, Int<Repeats>>{}, Step<_2, _1, _3>{})));
+  using PermuteTileN =
+      decltype(filter(make_ordered_layout(Shape<Int<Fragment>, Int<MmaAtomN>, Int<Repeats>>{}, Step<_2, _1, _3>{})));
+
+  using StrideK       = decltype(replace<0>(StrideK_{}, Stride<IndexType, IndexType>{}));
+  using SmemLayoutK   = decltype(composition(CanonicalSmemLayout{}, make_tile(PermuteTileN{}, _, _)));
+  using TmeKTileShape = decltype(make_shape(shape(PermuteTileN{}), Int<SmemTileK>{}));
+
+  using TME_K = decltype(make_tme_copy<InnerHint, OuterHint>(
+      MP31_TME_LOAD{},
+      make_tensor(make_gmem_ptr(static_cast<Element const*>(nullptr)), repeat_like(StrideK{}, int32_t(0)), StrideK{}),
+      take<0, 2>(SmemLayoutK{}),
+      TmeKTileShape{}));
+
+  template <class GEngine, class GLayout>
+  static TME_K make_tme_copy(Tensor<GEngine, GLayout> const& gtensor) {
+    MUTE_STATIC_ASSERT_V(rank(gtensor) == _4{});
+    auto permute_tile =
+        make_tile(make_layout(make_shape(Int<Fragment>{}, ceil_div(shape<0>(gtensor), Fragment))), _, _, _);
+    auto permuted_gtensor = make_tensor(gtensor.data(), composition(gtensor.layout(), permute_tile));
+    return mute::make_tme_copy<InnerHint, OuterHint>(
+        MP31_TME_LOAD{}, permuted_gtensor, take<0, 2>(SmemLayoutK{}), TmeKTileShape{});
+  }
+
+  template <class GEngine, class GLayout>
+  MUTE_HOST_DEVICE static auto get_permuted_shape(Tensor<GEngine, GLayout> const& gtensor) {
+    MUTE_STATIC_ASSERT_V(rank(gtensor) == _4{});
+    auto permute_tile =
+        make_tile(make_layout(make_shape(Int<Fragment>{}, ceil_div(shape<0>(gtensor), Fragment))), _, _, _);
+    return shape(composition(gtensor.layout(), permute_tile));
+  }
+
+  // Maps MMA column index back to logical [0, SmemTileN) column index in the 64-token KV block.
+  MUTE_HOST_DEVICE static constexpr int mma_col_to_logical(int mma_col) {
+    constexpr int stride_group = SmemTileN / Fragment;  // 64 / 8 = 8
+    return (mma_col % stride_group) * Fragment + (mma_col / stride_group);
+  }
+};
+
+// -----------------------------------------------------------------------------
+// MP31 Warp-Specialized Async TME Pipeline
+// -----------------------------------------------------------------------------
+template <uint32_t Stages_, uint32_t BarPerStageRatio_ = 1>
+struct PipelineStateWS {
+  static constexpr uint32_t Stages               = Stages_;
+  static constexpr uint32_t BarPerStageRatio     = BarPerStageRatio_;
+  static constexpr uint32_t BarrierRingSize      = Stages * BarPerStageRatio;
+  static constexpr uint32_t InitialProducerPhase = 1;
+
+  int      stage_index_   = 0;
+  uint32_t barrier_index_ = 0;
+  uint32_t phase_         = 0;
+  uint32_t count_         = 0;
+
+  MUTLASS_DEVICE PipelineStateWS() = default;
+  MUTLASS_DEVICE PipelineStateWS(int s, uint32_t b, uint32_t p, uint32_t c)
+      : stage_index_(s), barrier_index_(b), phase_(p), count_(c) {
+  }
+
+  MUTLASS_DEVICE int index() const {
+    return stage_index_;
+  }
+  MUTLASS_DEVICE uint32_t barrier_index() const {
+    return barrier_index_;
+  }
+  MUTLASS_DEVICE uint32_t phase() const {
+    return phase_;
+  }
+  MUTLASS_DEVICE uint32_t count() const {
+    return count_;
+  }
+
+  MUTLASS_DEVICE void operator++() {
+    if constexpr (Stages > 0) {
+      ++barrier_index_;
+      ++count_;
+      ++stage_index_;
+      if (stage_index_ == static_cast<int>(Stages)) stage_index_ = 0;
+      if (barrier_index_ == BarrierRingSize) {
+        barrier_index_ = 0;
+        phase_ ^= 1;
+      }
+    }
+  }
+};
+
+template <class Pipeline>
+MUTLASS_DEVICE typename Pipeline::PipelineState make_producer_start_state() {
+  return {0, 0, 1, 0};
+}
+
+template <int Stages_, int BarPerStageRatio_ = 1>
+class Mp31TmePipeline {
+ public:
+  using FullBarrier                          = mutlass::arch::AsyncTransactionBarrier;
+  using EmptyBarrier                         = mutlass::arch::AsyncBarrier;
+  static constexpr uint32_t Stages           = Stages_;
+  static constexpr uint32_t BarPerStageRatio = BarPerStageRatio_;
+  using PipelineState                        = PipelineStateWS<Stages, BarPerStageRatio>;
+
+  static constexpr uint32_t NumBarriersPerStage = 2 * BarPerStageRatio;
+  static constexpr uint32_t NumFullBarriers     = Stages * BarPerStageRatio;
+  static constexpr uint32_t NumEmptyBarriers    = NumFullBarriers;
+  static constexpr uint32_t NumBarriers         = Stages * NumBarriersPerStage;
+
+  struct Params {
+    uint32_t transaction_bytes = 0;
+    uint32_t num_consumers     = 0;
+    uint32_t num_producers     = 1;
+  };
+
+  MUTLASS_DEVICE Mp31TmePipeline(Params params, uint32_t barrier_base = 0, uint32_t init_warps = 1)
+      : params_(params), barrier_base_(barrier_base + FullBarrier::ReservedAsyncBarrierCount) {
+    int warp_idx = mutlass::canonical_warp_idx();
+    if (warp_idx < static_cast<int>(init_warps)) {
+      MUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < Stages; ++i) {
+        MUTLASS_PRAGMA_UNROLL
+        for (int j = 0; j < BarPerStageRatio; ++j) {
+          FullBarrier::init(barrier_base_ + i * BarPerStageRatio + j, params_.num_producers, 0);
+        }
+      }
+      MUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < Stages; ++i) {
+        MUTLASS_PRAGMA_UNROLL
+        for (int j = 0; j < BarPerStageRatio; ++j) {
+          uint32_t const barrier_index = i * BarPerStageRatio + j;
+          uint32_t const init_phase    = barrier_index < Stages ? 0 : 1;
+          EmptyBarrier::init(barrier_base_ + NumFullBarriers + barrier_index, params_.num_consumers, init_phase);
+        }
+      }
+    }
+  }
+
+  MUTLASS_DEVICE void producer_acquire(PipelineState state) {
+    if constexpr (Stages > 0) {
+      uint32_t empty_id = barrier_base_ + NumFullBarriers + state.barrier_index();
+      EmptyBarrier::wait(empty_id, state.phase());
+      uint32_t full_id = barrier_base_ + state.barrier_index();
+      FullBarrier::arrive_and_expect_tx(full_id, params_.transaction_bytes);
+    }
+  }
+
+  MUTLASS_DEVICE uint32_t producer_get_barrier_id(PipelineState state) {
+    return (Stages > 0) ? (barrier_base_ + state.barrier_index()) : 0u;
+  }
+
+  MUTLASS_DEVICE void consumer_wait(PipelineState state) {
+    if constexpr (Stages > 0) {
+      uint32_t full_id = barrier_base_ + state.barrier_index();
+      FullBarrier::wait(full_id, state.phase());
+    }
+  }
+
+  MUTLASS_DEVICE void consumer_release(PipelineState state) {
+    if constexpr (Stages > 0) {
+      uint32_t empty_id = barrier_base_ + NumFullBarriers + (state.barrier_index() + Stages) % NumFullBarriers;
+      EmptyBarrier::arrive(empty_id);
+    }
+  }
+
+ private:
+  Params   params_;
+  uint32_t barrier_base_;
+};
+
+// -----------------------------------------------------------------------------
+// SIMD float4 Online Softmax for MP31 (empty-row safe: O=0, LSE=-inf)
+// -----------------------------------------------------------------------------
+template <int Rows>
+struct OnlineSoftmax {
+  using TensorT = decltype(make_tensor<float>(Shape<Int<Rows>>{}));
+  TensorT     row_max;
+  TensorT     row_sum;
+  float const sm_scale;
+  float const sm_scale_log2;
+
+  MUTLASS_DEVICE explicit OnlineSoftmax(float scale) : sm_scale(scale), sm_scale_log2(scale * kLog2e) {
+  }
+
+  template <bool IsFirst, class AccQK, class TiledMmaQK>
+  MUTLASS_DEVICE auto online_softmax(AccQK& acc_qk, TiledMmaQK const& tiled_mma_qk) {
+    Tensor acc_qk_mn = make_tensor(acc_qk.data(), layout_acc_mn(tiled_mma_qk, acc_qk.layout()));
+    static_assert(size<0>(acc_qk_mn) == Rows);
+
+    Tensor correction_scales = make_tensor<float>(Shape<Int<Rows>>{});
+    Tensor row_max_prev      = make_tensor<float>(Shape<Int<Rows>>{});
+
+    // 1. Thread-local max
+    MUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < size<0>(acc_qk_mn); ++i) {
+      float cur_max = -std::numeric_limits<float>::infinity();
+      if constexpr (!IsFirst) {
+        row_max_prev(i) = row_max(i);
+        cur_max         = row_max(i);
+      }
+      MUTLASS_PRAGMA_UNROLL
+      for (int j = 0; j < size<1>(acc_qk_mn); ++j) {
+        cur_max = fmaxf(cur_max, acc_qk_mn(i, j));
+      }
+      row_max(i) = cur_max;
+    }
+
+    // 2. Warp N-reduction for row_max
+    auto          reduction_target = reduction_target_n(tiled_mma_qk);
+    constexpr int red_rank         = decltype(rank(reduction_target))::value;
+    for_each(make_seq<red_rank>{}, [&](auto r) {
+      MUTLASS_PRAGMA_UNROLL
+      for (int j = 1; j < shape<r>(reduction_target); j *= 2) {
+        MUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < size<0>(acc_qk_mn); ++i) {
+          row_max(i) = fmaxf(row_max(i), __shfl_xor_sync(uint32_t(-1), row_max(i), stride<r>(reduction_target) * j));
+        }
+      }
+    });
+
+    // 3. SIMD float4 fast_exp2 + row_sum
+    MUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < size<0>(acc_qk_mn); ++i) {
+      float rmax        = row_max(i);
+      bool  all_neg_inf = (rmax == -std::numeric_limits<float>::infinity());
+      float scale_max   = all_neg_inf ? 0.0f : (rmax * sm_scale_log2);
+
+      MUTLASS_PRAGMA_UNROLL
+      for (int j = 0; j < size<1>(acc_qk_mn); j += 4) {
+        float4 v;
+        if (all_neg_inf) {
+          v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        } else {
+          v = make_float4(acc_qk_mn(i, j + 0) * sm_scale_log2 - scale_max,
+                          acc_qk_mn(i, j + 1) * sm_scale_log2 - scale_max,
+                          acc_qk_mn(i, j + 2) * sm_scale_log2 - scale_max,
+                          acc_qk_mn(i, j + 3) * sm_scale_log2 - scale_max);
+          mute::fast_exp2(v, v);
+        }
+        acc_qk_mn(i, j + 0) = v.x;
+        acc_qk_mn(i, j + 1) = v.y;
+        acc_qk_mn(i, j + 2) = v.z;
+        acc_qk_mn(i, j + 3) = v.w;
+      }
+
+      if constexpr (!IsFirst) {
+        if (all_neg_inf || row_max_prev(i) == -std::numeric_limits<float>::infinity()) {
+          correction_scales(i) = 0.0f;
+        } else {
+          correction_scales(i) = exp2f((row_max_prev(i) - rmax) * sm_scale_log2);
+        }
+        row_sum(i) = correction_scales(i) * row_sum(i);
+      } else {
+        correction_scales(i) = 1.0f;
+      }
+
+      float4 sum4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      MUTLASS_PRAGMA_UNROLL
+      for (int j = 0; j < size<1>(acc_qk_mn); j += 4) {
+        float4 vec = make_float4(acc_qk_mn(i, j + 0), acc_qk_mn(i, j + 1), acc_qk_mn(i, j + 2), acc_qk_mn(i, j + 3));
+        if (j == 0) {
+          sum4 = vec;
+        } else {
+          mute::add(sum4, vec, sum4);
+        }
+      }
+      float2 sum2;
+      mute::add(sum2, make_float2(sum4.x, sum4.y), make_float2(sum4.z, sum4.w));
+      float row_sum_block = sum2.x + sum2.y;
+      row_sum(i)          = IsFirst ? row_sum_block : (row_sum(i) + row_sum_block);
+    }
+    return correction_scales;
+  }
+
+  template <class AccPV, class TiledMmaPV>
+  MUTLASS_DEVICE void rescale_o(AccPV& acc_pv, TiledMmaPV const& tiled_mma_pv, TensorT const& correction_scales) {
+    Tensor acc_pv_mn = make_tensor(acc_pv.data(), layout_acc_mn(tiled_mma_pv, acc_pv.layout()));
+    static_assert(size<0>(acc_pv_mn) == Rows);
+    MUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < size<0>(acc_pv_mn); ++i) {
+      float c = correction_scales(i);
+      MUTLASS_PRAGMA_UNROLL
+      for (int j = 0; j < size<1>(acc_pv_mn); j += 4) {
+        acc_pv_mn(i, j + 0) *= c;
+        acc_pv_mn(i, j + 1) *= c;
+        acc_pv_mn(i, j + 2) *= c;
+        acc_pv_mn(i, j + 3) *= c;
+      }
+    }
+  }
+
+  // Finalize acc_pv in place; returns natural-log LSE (empty row -> -inf, O -> 0)
+  template <class AccPV, class TiledMmaPV>
+  MUTLASS_DEVICE auto tail(AccPV& acc_pv, TiledMmaPV const& tiled_mma_pv) {
+    Tensor acc_pv_mn = make_tensor(acc_pv.data(), layout_acc_mn(tiled_mma_pv, acc_pv.layout()));
+
+    auto          reduction_target = reduction_target_n(tiled_mma_pv);
+    constexpr int red_rank         = decltype(rank(reduction_target))::value;
+    for_each(make_seq<red_rank>{}, [&](auto r) {
+      MUTLASS_PRAGMA_UNROLL
+      for (int j = 1; j < shape<r>(reduction_target); j *= 2) {
+        MUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < size<0>(acc_pv_mn); ++i) {
+          row_sum(i) = row_sum(i) + __shfl_xor_sync(uint32_t(-1), row_sum(i), stride<r>(reduction_target) * j);
+        }
+      }
+    });
+
+    Tensor lse = make_fragment_like(row_sum);
+    MUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < size<0>(acc_pv_mn); ++i) {
+      float sum     = row_sum(i);
+      bool  empty   = (sum == 0.0f || sum != sum || row_max(i) == -std::numeric_limits<float>::infinity());
+      float inv_sum = empty ? 0.0f : __frcp_rn(sum);
+      lse(i)        = empty ? -std::numeric_limits<float>::infinity() : (row_max(i) * sm_scale + __logf(sum));
+      MUTLASS_PRAGMA_UNROLL
+      for (int j = 0; j < size<1>(acc_pv_mn); j += 4) {
+        acc_pv_mn(i, j + 0) *= inv_sum;
+        acc_pv_mn(i, j + 1) *= inv_sum;
+        acc_pv_mn(i, j + 2) *= inv_sum;
+        acc_pv_mn(i, j + 3) *= inv_sum;
+      }
+    }
+    return lse;
+  }
+};
+
+// -----------------------------------------------------------------------------
+// Valid-bits helpers (supports both nullptr -> tail-only mask and uint32 words)
+// -----------------------------------------------------------------------------
+MUTLASS_DEVICE uint64_t
+load_64_valid_mask(uint32_t const* valid_bits, int64_t batch_idx, int sub_blk64, int num_sub_blks, int seq_len) {
+  int64_t  tok_base = int64_t(sub_blk64) * 64;
+  uint64_t seq_mask;
+  if (tok_base + 64 <= seq_len) {
+    seq_mask = ~0ULL;
+  } else if (tok_base >= seq_len) {
+    return 0ULL;
+  } else {
+    int rem  = static_cast<int>(seq_len - tok_base);
+    seq_mask = (1ULL << rem) - 1ULL;
+  }
+  if (valid_bits == nullptr) {
+    return seq_mask;
+  }
+  int64_t  word_base = (batch_idx * int64_t(num_sub_blks) + int64_t(sub_blk64)) * 2;
+  uint64_t lo        = static_cast<uint64_t>(valid_bits[word_base]);
+  uint64_t hi        = static_cast<uint64_t>(valid_bits[word_base + 1]);
+  return ((hi << 32) | lo) & seq_mask;
+}
+
+}  // namespace bsa_mp31

@@ -182,3 +182,28 @@ native router path instead of a wrapper-level integration.
 
 The fused gate path is validated for GLM-5.3-Flash-style routing with ``288``
 experts.
+
+MP31 Custom Kernels
+-------------------
+
+Pure MUSA C++ and MTGPU LLVM IR kernels targeting MTT S5000 (``mp_31``) under
+``mate.mp31_kernels`` (:doc:`MP31 Custom Kernels <api/mp31_kernels>`), covering
+blockwise FP8 GEMM, dense BF16 GEMM, MoE BF16 grouped GEMM, Block-Sparse
+Attention (BSA), and FlashAttention backward for ``head_dim=128`` and ``256``.
+
+- ``mate.mp31_kernels.fp8_gemm.gemm_fp8_blockwise_1x128x128``
+- ``mate.mp31_kernels.fp8_gemm.gemm_fp8_wgrad_1x1x128``
+- ``mate.mp31_kernels.bf16_gemm.bf16_gemm_mp31``
+- ``mate.mp31_kernels.bf16_gemm.bf16_dense_gemm_v2_mp31``
+- ``mate.mp31_kernels.grouped_gemm.moe_build_grouped_meta``
+- ``mate.mp31_kernels.grouped_gemm.m_grouped_bf16_gemm_nt_mp31``
+- ``mate.mp31_kernels.grouped_gemm.m_grouped_bf16_gemm_nn_mp31``
+- ``mate.mp31_kernels.grouped_gemm.k_grouped_bf16_gemm_tn_mp31``
+- ``mate.mp31_kernels.bsa.block_sparse_attention``
+- ``mate.mp31_kernels.bsa.fine_attention_bsa_mp31``
+- ``mate.mp31_kernels.fa128_bwd.flash_attn_varlen_bwd_d128``
+- ``mate.mp31_kernels.fa128_bwd.flash_attn_bwd_d128``
+- ``mate.mp31_kernels.fa256_bwd.flash_attn_bwd_d256``
+- ``mate.mp31_kernels.fa256_bwd.flash_attn_varlen_bwd_d256``
+- ``mate.mp31_kernels.fa256_bwd.flash_attn_d256_func``
+- ``mate.mp31_kernels.fa256_bwd.flash_attn_d256_varlen_func``

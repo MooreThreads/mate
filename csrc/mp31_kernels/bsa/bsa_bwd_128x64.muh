@@ -1,0 +1,830 @@
+#pragma once
+
+// =============================================================================
+// Native Full-M=64/N=128 (BQ=128, BKV=64, D=128) 7-WS (896-Thread) Balanced BWD
+// Pure MUSA C++ (Multi-Warp TME + SQMMA + 4-Role Warp Specialization), ZERO TileLang/MATE.
+//
+// Architecture v2 (Eliminates v1's 60/40 C0/C1 imbalance & shared dO serialization!):
+//   7 WarpSquads (896 threads/CTA, 1 CTA/MP, <=140 regs/th, ZERO spills!):
+//     - Role C0   (2 WS, tid   0..255): S=Qa@Kt^T + dP=dOa@Vt^T + exp2 + dS  (20% FLOPs/WS, 64 acc regs)
+//     - Role C_dV (1 WS, tid 256..383): dV += P^T @ dOb  (MP31_64x128x64_SS) (20% FLOPs/WS, 64 acc regs)
+//     - Role C_dK (1 WS, tid 384..511): dK += dS^T @ Qb  (MP31_64x128x64_SS) (20% FLOPs/WS, 64 acc regs)
+//     - Role C_dQ (2 WS, tid 512..767): dQ = dS @ K_32   (MP31_64x128x64_SS) + BF2/FP32 atomicAdd (64 acc regs)
+//     - Role Prod (1 WS, tid 768..895): 3 INDEPENDENT producer warps!
+//         * Warp 0: Qa[s] + dOa[s] (NEVER blocked by dV/dK/dQ; prefetches s+1 right after S/dP!)
+//         * Warp 1: dOb_h0[s], dOb_h1[s] (16K each, 100% L2 hit from dOa[s]!)
+//         * Warp 2: Qb_h0[s],  Qb_h1[s]  (16K each, 100% L2 hit from Qa[s]!)
+//         * Warp 3: Resident K_32 TME load at CTA start, then exits cleanly
+//
+// Exact 192 KiB SMEM fit (196,608 B, 0 static SMEM, s_tid reuses smem_raw[0] before barrier init):
+//   K_32(16K) + Kt_16(16K) + Vt_16(16K) + Qa(32K) + dOa(32K) +
+//   dOb_h(16K) + Qb_h(16K) + sPt(16K) + sdSt(16K) + sdS(16K) = 192 KiB EXACT!
+// =============================================================================
+
+#ifndef BWD128_HINT_K
+#define BWD128_HINT_K CACHE_ONCE
+#endif
+#ifndef BWD128_HINT_QA
+#define BWD128_HINT_QA CACHE_NORMAL
+#endif
+#ifndef BWD128_HINT_QB
+#define BWD128_HINT_QB CACHE_NORMAL
+#endif
+#ifndef BWD128_HINT_DOA
+#define BWD128_HINT_DOA CACHE_NORMAL
+#endif
+#ifndef BWD128_HINT_DOB
+#define BWD128_HINT_DOB CACHE_NORMAL
+#endif
+#ifndef BWD128_SPLIT_TH
+#define BWD128_SPLIT_TH 64
+#endif
+#ifndef BWD128_SPLIT_CH
+#define BWD128_SPLIT_CH 64
+#endif
+#ifndef BWD128_SCHED_MODE
+#define BWD128_SCHED_MODE 1
+#endif
+
+namespace bwd_5ws {
+
+template <class Element>
+struct Mma128x64Selector;
+
+template <>
+struct Mma128x64Selector<mutlass::bfloat16_t> {
+  using Op_S_dP  = MP31_64x64x64_F32BF16BF16_SS<TCE::Major::K, TCE::Major::K>;
+  using Op_dV_dK = MP31_64x128x64_F32BF16BF16_SS<TCE::Major::MN, TCE::Major::MN>;
+  using Op_dQ    = MP31_64x128x64_F32BF16BF16_SS<TCE::Major::K, TCE::Major::MN>;
+};
+
+template <>
+struct Mma128x64Selector<mutlass::half_t> {
+  using Op_S_dP  = MP31_64x64x64_F32F16F16_SS<TCE::Major::K, TCE::Major::K>;
+  using Op_dV_dK = MP31_64x128x64_F32F16F16_SS<TCE::Major::MN, TCE::Major::MN>;
+  using Op_dQ    = MP31_64x128x64_F32F16F16_SS<TCE::Major::K, TCE::Major::MN>;
+};
+
+template <class Element>
+struct Bwd128x64Types {
+  using Sel = Mma128x64Selector<Element>;
+
+  using SmemAtomKD     = mute::MP31::SQMMA::Layout_SL256_SS256_SG16_Atom<64, 128, Element, TCE::Major::K>;
+  using SmemAtomDK     = mute::MP31::SQMMA::Layout_SL256_SS256_SG32_Atom<128, 64, Element, TCE::Major::MN>;
+  using SmemAtom64x64K = mute::MP31::SQMMA::Layout_SL256_SS256_SG16_Atom<64, 64, Element, TCE::Major::K>;
+  using SmemAtom64x64M = mute::MP31::SQMMA::Layout_SL256_SS256_SG32_Atom<64, 64, Element, TCE::Major::MN>;
+
+  // BQ=128 SMEM layouts
+  using SmemLayoutQa =
+      decltype(tile_to_shape(SmemAtomKD{}, make_shape(_128{}, _128{})));  // 32 KiB [128_Q, 128_D] K-major
+  using SmemLayoutQbH = SmemAtomDK;  // 16 KiB [128_D, 64_Q]  MN-major (half-streamed!)
+  using SmemLayoutPt =
+      decltype(tile_to_shape(SmemAtom64x64M{}, make_shape(_64{}, _128{})));  // 16 KiB [64_K,  128_Q] MN-major
+  using SmemLayoutdSt =
+      decltype(tile_to_shape(SmemAtom64x64M{}, make_shape(_64{}, _128{})));  // 16 KiB [64_K,  128_Q] MN-major
+  using SmemLayoutdS =
+      decltype(tile_to_shape(SmemAtom64x64K{}, make_shape(_128{}, _64{})));  // 16 KiB [128_Q, 64_K]  K-major
+
+  using TiledMma_S_dP  = decltype(make_tiled_mma(MMA_Atom<typename Sel::Op_S_dP>{}, Layout<Shape<_2, _1, _1>>{}));
+  using TiledMma_dV_dK = decltype(make_tiled_mma(MMA_Atom<typename Sel::Op_dV_dK>{}, Layout<Shape<_1, _1, _1>>{}));
+  using TiledMma_dQ    = decltype(make_tiled_mma(MMA_Atom<typename Sel::Op_dQ>{}, Layout<Shape<_2, _1, _1>>{}));
+
+  using Shape3D    = Shape<int32_t, int32_t, int32_t>;
+  using Stride3D_K = Stride<int64_t, _1, int64_t>;
+  using Stride3D_M = Stride<_1, int64_t, int64_t>;
+
+  using TME_K_32   = decltype(make_tme_copy<TME::CacheHint::BWD128_HINT_K, TME::CacheHint::BWD128_HINT_K>(
+      MP31_TME_LOAD{},
+      make_tensor(
+          make_gmem_ptr(static_cast<Element const*>(nullptr)), repeat_like(Stride3D_M{}, int32_t(0)), Stride3D_M{}),
+      SmemAtomDK{}));
+  using TME_Qa_16  = decltype(make_tme_copy<TME::CacheHint::BWD128_HINT_QA, TME::CacheHint::BWD128_HINT_QA>(
+      MP31_TME_LOAD{},
+      make_tensor(
+          make_gmem_ptr(static_cast<Element const*>(nullptr)), repeat_like(Stride3D_K{}, int32_t(0)), Stride3D_K{}),
+      SmemLayoutQa{},
+      Shape<_128, _128>{}));
+  using TME_Qb_32  = decltype(make_tme_copy<TME::CacheHint::BWD128_HINT_QB, TME::CacheHint::BWD128_HINT_QB>(
+      MP31_TME_LOAD{},
+      make_tensor(
+          make_gmem_ptr(static_cast<Element const*>(nullptr)), repeat_like(Stride3D_M{}, int32_t(0)), Stride3D_M{}),
+      SmemAtomDK{}));
+  using TME_dOa_16 = decltype(make_tme_copy<TME::CacheHint::BWD128_HINT_DOA, TME::CacheHint::BWD128_HINT_DOA>(
+      MP31_TME_LOAD{},
+      make_tensor(
+          make_gmem_ptr(static_cast<Element const*>(nullptr)), repeat_like(Stride3D_K{}, int32_t(0)), Stride3D_K{}),
+      SmemLayoutQa{},
+      Shape<_128, _128>{}));
+  using TME_dOb_32 = decltype(make_tme_copy<TME::CacheHint::BWD128_HINT_DOB, TME::CacheHint::BWD128_HINT_DOB>(
+      MP31_TME_LOAD{},
+      make_tensor(
+          make_gmem_ptr(static_cast<Element const*>(nullptr)), repeat_like(Stride3D_M{}, int32_t(0)), Stride3D_M{}),
+      SmemAtomDK{}));
+
+  static constexpr int kTileBytes16K = 64 * 128 * int(sizeof(Element));   // 16384 B
+  static constexpr int kTileBytes32K = 128 * 128 * int(sizeof(Element));  // 32768 B
+};
+
+template <class Element>
+struct Bwd128x64Params {
+  using T = Bwd128x64Types<Element>;
+  typename T::TME_K_32   tme_k_32;
+  typename T::TME_Qa_16  tme_qa_16;
+  typename T::TME_Qb_32  tme_qb_32;
+  typename T::TME_dOa_16 tme_doa_16;
+  typename T::TME_dOb_32 tme_dob_32;
+  typename T::Shape3D    shape_k_32;
+  typename T::Shape3D    shape_q_16;
+  typename T::Shape3D    shape_q_32;
+
+  Element const* ptr_k;
+  Element const* ptr_v;
+  float const*   ptr_lse_log2_m;
+  float const*   ptr_delta_s;
+  Element*       ptr_dk;
+  Element*       ptr_dv;
+  float*         ptr_part_dk;
+  float*         ptr_part_dv;
+  float*         ptr_dq_acc;
+
+  int32_t const* k2q_indices;
+  int32_t const* task_col;
+  int32_t const* task_q0;
+  int32_t const* task_q1;
+  int32_t const* task_slot;
+  int32_t*       counters;
+
+  uint32_t const* kv_valid_bits;
+
+  int32_t B, H_q, H_kv, gqa_ratio;
+  int32_t S_q, S_kv;
+  int32_t N_q, N_kv;
+  int32_t num_kv_sub64;
+  float   softmax_scale;
+  float   softmax_scale_log2;
+};
+
+// =============================================================================
+// 7-WS (896-Thread) Balanced Native (BQ=128, BKV=64, D=128) BWD Kernel
+// =============================================================================
+template <class Element, bool IsCausal, bool UseBf2Atomic>
+__global__ __launch_bounds__(896,
+                             1) void bwd_5ws_128x64_kernel(__grid_constant__ Bwd128x64Params<Element> const params) {
+  using T = Bwd128x64Types<Element>;
+
+  struct alignas(4096) SharedStorage {
+    mute::array_aligned<Element, 64 * 128, 4096>  smem_k_32;   // 16 KiB
+    mute::array_aligned<Element, 64 * 128, 4096>  smem_kt_16;  // 16 KiB
+    mute::array_aligned<Element, 64 * 128, 4096>  smem_vt_16;  // 16 KiB
+    mute::array_aligned<Element, 128 * 128, 4096> smem_qa;     // 32 KiB (dedicated to C0)
+    mute::array_aligned<Element, 128 * 128, 4096> smem_doa;    // 32 KiB (dedicated to C0 - NO sharing with dOb!)
+    mute::array_aligned<Element, 128 * 64, 4096>  smem_dob_h;  // 16 KiB (half-streamed to C_dV)
+    mute::array_aligned<Element, 128 * 64, 4096>  smem_qb_h;   // 16 KiB (half-streamed to C_dK)
+    mute::array_aligned<Element, 64 * 128, 4096>  smem_pt;     // 16 KiB (C0 -> C_dV)
+    mute::array_aligned<Element, 64 * 128, 4096>  smem_dst;    // 16 KiB (C0 -> C_dK)
+    mute::array_aligned<Element, 128 * 64, 4096>  smem_ds;     // 16 KiB (C0 -> C_dQ)
+  };
+  static_assert(sizeof(SharedStorage) == 192 * 1024, "SharedStorage must be exact 192 KiB");
+
+  extern __shared__ __align__(4096) uint8_t smem_raw[];
+  SharedStorage&                            smem = *reinterpret_cast<SharedStorage*>(smem_raw);
+
+  mutlass::arch::allocate_async_barriers(17);
+  constexpr uint32_t kBarK32Full  = 1;   // Tx, arr=1  (Prod W3 -> C_dQ)
+  constexpr uint32_t kBarKv16Full = 2;   // arr=4      (Prod W0..3 -> C0)
+  constexpr uint32_t kBarQaFull   = 3;   // Tx, arr=1  (Prod W0 -> C0)
+  constexpr uint32_t kBarQaEmpty  = 4;   // arr=8      (C0 -> Prod W0)
+  constexpr uint32_t kBarDoaFull  = 5;   // Tx, arr=1  (Prod W0 -> C0)
+  constexpr uint32_t kBarDoaEmpty = 6;   // arr=8      (C0 -> Prod W0)
+  constexpr uint32_t kBarDobFull  = 7;   // Tx, arr=1  (Prod W1 -> C_dV, 2x/step)
+  constexpr uint32_t kBarDobEmpty = 8;   // arr=4      (C_dV -> Prod W1, 2x/step)
+  constexpr uint32_t kBarQbFull   = 9;   // Tx, arr=1  (Prod W2 -> C_dK, 2x/step)
+  constexpr uint32_t kBarQbEmpty  = 10;  // arr=4      (C_dK -> Prod W2, 2x/step)
+  constexpr uint32_t kBarPtFull   = 11;  // arr=8      (C0 -> C_dV)
+  constexpr uint32_t kBarPtEmpty  = 12;  // arr=4      (C_dV -> C0)
+  constexpr uint32_t kBarDstFull  = 13;  // arr=8      (C0 -> C_dK)
+  constexpr uint32_t kBarDstEmpty = 14;  // arr=4      (C_dK -> C0)
+  constexpr uint32_t kBarDsFull   = 15;  // arr=8      (C0 -> C_dQ)
+  constexpr uint32_t kBarDsEmpty  = 16;  // arr=8      (C_dQ -> C0)
+
+  int32_t const tid = int32_t(threadIdx.x);
+
+  // Dynamic task fetch reusing smem_raw[0..3] before barrier init + __syncthreads() -> 0 extra SMEM!
+  int32_t t_id;
+  {
+    int32_t* s_tid = reinterpret_cast<int32_t*>(smem_raw);
+    if (tid == 0) *s_tid = atomicAdd(&params.counters[2], 1);
+    __syncthreads();
+    t_id = *s_tid;
+  }
+  int32_t const total_tasks = params.counters[0];
+  if (t_id >= total_tasks) return;
+
+  int32_t const col  = params.task_col[t_id];
+  int32_t const q0   = params.task_q0[t_id];
+  int32_t const q1   = params.task_q1[t_id];
+  int32_t const slot = params.task_slot[t_id];
+  if (q0 >= q1) return;
+
+  // Warp-uniform barrier initialization (-Od3 safe!)
+  if (tid < 32) {
+    mutlass::arch::AsyncTransactionBarrier::init(kBarK32Full, 1, 0);
+    mutlass::arch::AsyncBarrier::init(kBarKv16Full, 4, 0);
+    mutlass::arch::AsyncTransactionBarrier::init(kBarQaFull, 1, 0);
+    mutlass::arch::AsyncBarrier::init(kBarQaEmpty, 8, 0);
+    mutlass::arch::AsyncTransactionBarrier::init(kBarDoaFull, 1, 0);
+    mutlass::arch::AsyncBarrier::init(kBarDoaEmpty, 8, 0);
+    mutlass::arch::AsyncTransactionBarrier::init(kBarDobFull, 1, 0);
+    mutlass::arch::AsyncBarrier::init(kBarDobEmpty, 4, 0);
+    mutlass::arch::AsyncTransactionBarrier::init(kBarQbFull, 1, 0);
+    mutlass::arch::AsyncBarrier::init(kBarQbEmpty, 4, 0);
+    mutlass::arch::AsyncBarrier::init(kBarPtFull, 8, 0);
+    mutlass::arch::AsyncBarrier::init(kBarPtEmpty, 4, 0);
+    mutlass::arch::AsyncBarrier::init(kBarDstFull, 8, 0);
+    mutlass::arch::AsyncBarrier::init(kBarDstEmpty, 4, 0);
+    mutlass::arch::AsyncBarrier::init(kBarDsFull, 8, 0);
+    mutlass::arch::AsyncBarrier::init(kBarDsEmpty, 8, 0);
+  }
+  __syncthreads();
+
+  int32_t const bh_q    = col / params.N_kv;
+  int32_t const kb      = col - bh_q * params.N_kv;
+  int32_t const b       = bh_q / params.H_q;
+  int32_t const hq      = bh_q - b * params.H_q;
+  int32_t const bh_kv   = b * params.H_kv + (hq / params.gqa_ratio);
+  int32_t const k_tok0  = kb * 64;
+  int32_t const n_steps = q1 - q0;
+
+  Tensor sK_32  = make_tensor(make_smem_ptr(smem.smem_k_32.data()), typename T::SmemAtomDK{});
+  Tensor sKt_16 = make_tensor(make_smem_ptr(smem.smem_kt_16.data()), typename T::SmemAtomKD{});
+  Tensor sVt_16 = make_tensor(make_smem_ptr(smem.smem_vt_16.data()), typename T::SmemAtomKD{});
+  Tensor sQa    = make_tensor(make_smem_ptr(smem.smem_qa.data()), typename T::SmemLayoutQa{});
+  Tensor sdOa   = make_tensor(make_smem_ptr(smem.smem_doa.data()), typename T::SmemLayoutQa{});
+  Tensor sdOb_h = make_tensor(make_smem_ptr(smem.smem_dob_h.data()), typename T::SmemLayoutQbH{});
+  Tensor sQb_h  = make_tensor(make_smem_ptr(smem.smem_qb_h.data()), typename T::SmemLayoutQbH{});
+  Tensor sPt    = make_tensor(make_smem_ptr(smem.smem_pt.data()), typename T::SmemLayoutPt{});
+  Tensor sdSt   = make_tensor(make_smem_ptr(smem.smem_dst.data()), typename T::SmemLayoutdSt{});
+  Tensor sdS    = make_tensor(make_smem_ptr(smem.smem_ds.data()), typename T::SmemLayoutdS{});
+
+  // ===========================================================================
+  // ROLE 4: MULTI-WARP PRODUCER WARPSQUAD (tid 768..895)
+  // ===========================================================================
+  if (tid >= 768) {
+    int32_t const p_lane = tid - 768;
+    int32_t const p_warp = p_lane >> 5;
+
+    // 1. Warp 3 fires resident K_32 [128_D, 64_K] TME load immediately (overlaps with Kt/Vt!)
+    if (p_warp == 3) {
+      Tensor mK_32  = params.tme_k_32.get_tme_tensor(params.shape_k_32);
+      Tensor gK_32  = local_tile(mK_32, Shape<_128, _64, _1>{}, make_coord(_0{}, kb, bh_kv));
+      auto   sl_k32 = params.tme_k_32.get_slice(_0{});
+      mutlass::arch::AsyncTransactionBarrier::arrive_and_expect_tx(kBarK32Full, T::kTileBytes16K);
+      copy(params.tme_k_32.with(kBarK32Full), sl_k32.partition_S(gK_32(_, _, _0{})), sl_k32.partition_D(sK_32));
+    }
+
+    // 2. All 128 producer threads load & pre-permute resident Kt_16, Vt_16 [64_K, 128_D]
+    int32_t const        col8        = p_lane & 15;
+    int32_t const        r_p0        = p_lane >> 4;
+    Element const* const k_base      = params.ptr_k + int64_t(bh_kv) * params.S_kv * 128;
+    Element const* const v_base      = params.ptr_v + int64_t(bh_kv) * params.S_kv * 128;
+    uint32_t const       kt_base_row = cast_smem_ptr_to_uint(smem.smem_kt_16.data()) >> 8;
+    uint32_t const       vt_base_row = cast_smem_ptr_to_uint(smem.smem_vt_16.data()) >> 8;
+    uint4* const         kt_u4       = reinterpret_cast<uint4*>(smem.smem_kt_16.data());
+    uint4* const         vt_u4       = reinterpret_cast<uint4*>(smem.smem_vt_16.data());
+
+    if (k_tok0 + 64 <= params.S_kv) {
+      MUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < 8; ++i) {
+        int32_t const dst_r                                        = i * 8 + r_p0;
+        int32_t const src_r                                        = (dst_r & 7) * 8 + (dst_r >> 3);
+        int64_t const goff                                         = int64_t(k_tok0 + src_r) * 128 + col8 * 8;
+        uint4 const   kv                                           = *reinterpret_cast<uint4 const*>(k_base + goff);
+        uint4 const   vv                                           = *reinterpret_cast<uint4 const*>(v_base + goff);
+        kt_u4[dst_r * 16 + (col8 ^ ((kt_base_row + dst_r) & 15u))] = kv;
+        vt_u4[dst_r * 16 + (col8 ^ ((vt_base_row + dst_r) & 15u))] = vv;
+      }
+    } else {
+      uint4 const z4 = make_uint4(0u, 0u, 0u, 0u);
+      MUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < 8; ++i) {
+        int32_t const dst_r = i * 8 + r_p0;
+        int32_t const src_r = (dst_r & 7) * 8 + (dst_r >> 3);
+        int32_t const k_tok = k_tok0 + src_r;
+        uint4         kv = z4, vv = z4;
+        if (k_tok < params.S_kv) {
+          int64_t const goff = int64_t(k_tok) * 128 + col8 * 8;
+          kv                 = *reinterpret_cast<uint4 const*>(k_base + goff);
+          vv                 = *reinterpret_cast<uint4 const*>(v_base + goff);
+        }
+        kt_u4[dst_r * 16 + (col8 ^ ((kt_base_row + dst_r) & 15u))] = kv;
+        vt_u4[dst_r * 16 + (col8 ^ ((vt_base_row + dst_r) & 15u))] = vv;
+      }
+    }
+    __threadfence_block();
+    mutlass::arch::AsyncBarrier::arrive(kBarKv16Full);
+
+    // 3. Independent warp-uniform TME loops! (-Od3 safe!)
+    if (p_warp == 0) {
+      // Warp 0: Dedicated to C0 (Qa + dOa) — NEVER waits on dV, dK, or dQ!
+      Tensor mQa    = params.tme_qa_16.get_tme_tensor(params.shape_q_16);
+      Tensor mdOa   = params.tme_doa_16.get_tme_tensor(params.shape_q_16);
+      auto   sl_qa  = params.tme_qa_16.get_slice(_0{});
+      auto   sl_doa = params.tme_doa_16.get_slice(_0{});
+      auto   tQa_s  = sl_qa.partition_D(sQa);
+      auto   tdOa_s = sl_doa.partition_D(sdOa);
+
+      uint32_t ph = 0u;
+      MUTLASS_PRAGMA_NO_UNROLL
+      for (int32_t s = 0; s < n_steps; ++s) {
+        int32_t const  qb      = params.k2q_indices[q0 + s];
+        uint32_t const ph_prev = ph ^ 1u;
+
+        mutlass::arch::AsyncBarrier::wait(kBarQaEmpty, ph_prev);
+        {
+          Tensor gQa = local_tile(mQa, Shape<_128, _128, _1>{}, make_coord(qb, _0{}, bh_q));
+          mutlass::arch::AsyncTransactionBarrier::arrive_and_expect_tx(kBarQaFull, T::kTileBytes32K);
+          copy(params.tme_qa_16.with(kBarQaFull), sl_qa.partition_S(gQa(_, _, _0{})), tQa_s);
+        }
+
+        mutlass::arch::AsyncBarrier::wait(kBarDoaEmpty, ph_prev);
+        {
+          Tensor gdOa = local_tile(mdOa, Shape<_128, _128, _1>{}, make_coord(qb, _0{}, bh_q));
+          mutlass::arch::AsyncTransactionBarrier::arrive_and_expect_tx(kBarDoaFull, T::kTileBytes32K);
+          copy(params.tme_doa_16.with(kBarDoaFull), sl_doa.partition_S(gdOa(_, _, _0{})), tdOa_s);
+        }
+
+        ph = ph_prev;
+      }
+    } else if (p_warp == 1) {
+      // Warp 1: Dedicated to C_dV (half-streamed dOb_h0, dOb_h1 -> 16K each, 100% L2 hit!)
+      Tensor mdOb   = params.tme_dob_32.get_tme_tensor(params.shape_q_32);
+      auto   sl_dob = params.tme_dob_32.get_slice(_0{});
+      auto   tdOb_s = sl_dob.partition_D(sdOb_h);
+
+      MUTLASS_PRAGMA_NO_UNROLL
+      for (int32_t s = 0; s < n_steps; ++s) {
+        int32_t const qb2 = params.k2q_indices[q0 + s] * 2;
+
+        // Half 0 (even sub-step -> wait Empty ph=1, signal Full 0->1)
+        mutlass::arch::AsyncBarrier::wait(kBarDobEmpty, 1u);
+        {
+          Tensor gdOb0 = local_tile(mdOb, Shape<_128, _64, _1>{}, make_coord(_0{}, qb2 + 0, bh_q));
+          mutlass::arch::AsyncTransactionBarrier::arrive_and_expect_tx(kBarDobFull, T::kTileBytes16K);
+          copy(params.tme_dob_32.with(kBarDobFull), sl_dob.partition_S(gdOb0(_, _, _0{})), tdOb_s);
+        }
+
+        // Half 1 (odd sub-step -> wait Empty ph=0, signal Full 1->0)
+        mutlass::arch::AsyncBarrier::wait(kBarDobEmpty, 0u);
+        {
+          Tensor gdOb1 = local_tile(mdOb, Shape<_128, _64, _1>{}, make_coord(_0{}, qb2 + 1, bh_q));
+          mutlass::arch::AsyncTransactionBarrier::arrive_and_expect_tx(kBarDobFull, T::kTileBytes16K);
+          copy(params.tme_dob_32.with(kBarDobFull), sl_dob.partition_S(gdOb1(_, _, _0{})), tdOb_s);
+        }
+      }
+    } else if (p_warp == 2) {
+      // Warp 2: Dedicated to C_dK (half-streamed Qb_h0, Qb_h1 -> 16K each, 100% L2 hit!)
+      Tensor mQb   = params.tme_qb_32.get_tme_tensor(params.shape_q_32);
+      auto   sl_qb = params.tme_qb_32.get_slice(_0{});
+      auto   tQb_s = sl_qb.partition_D(sQb_h);
+
+      MUTLASS_PRAGMA_NO_UNROLL
+      for (int32_t s = 0; s < n_steps; ++s) {
+        int32_t const qb2 = params.k2q_indices[q0 + s] * 2;
+
+        mutlass::arch::AsyncBarrier::wait(kBarQbEmpty, 1u);
+        {
+          Tensor gQb0 = local_tile(mQb, Shape<_128, _64, _1>{}, make_coord(_0{}, qb2 + 0, bh_q));
+          mutlass::arch::AsyncTransactionBarrier::arrive_and_expect_tx(kBarQbFull, T::kTileBytes16K);
+          copy(params.tme_qb_32.with(kBarQbFull), sl_qb.partition_S(gQb0(_, _, _0{})), tQb_s);
+        }
+
+        mutlass::arch::AsyncBarrier::wait(kBarQbEmpty, 0u);
+        {
+          Tensor gQb1 = local_tile(mQb, Shape<_128, _64, _1>{}, make_coord(_0{}, qb2 + 1, bh_q));
+          mutlass::arch::AsyncTransactionBarrier::arrive_and_expect_tx(kBarQbFull, T::kTileBytes16K);
+          copy(params.tme_qb_32.with(kBarQbFull), sl_qb.partition_S(gQb1(_, _, _0{})), tQb_s);
+        }
+      }
+    }
+    return;
+  }
+
+  int32_t const lane128 = tid & 127;
+  int32_t const r_in16  = lane128 >> 3;
+  int32_t const k_lane  = lane128 & 7;
+
+  // Helper to load kv_valid_bits (for C0, C_dV, C_dK)
+  auto load_kv_bits = [&]() -> uint2 {
+    uint32_t kv_lo = 0xffffffffu, kv_hi = 0xffffffffu;
+    if (params.kv_valid_bits != nullptr) {
+      int64_t off = (int64_t(b) * params.num_kv_sub64 + kb) * 2;
+      kv_lo       = params.kv_valid_bits[off];
+      kv_hi       = params.kv_valid_bits[off + 1];
+    }
+    if (k_tok0 + 64 > params.S_kv) {
+      int rem = params.S_kv - k_tok0;
+      if (rem <= 0) {
+        kv_lo = 0u;
+        kv_hi = 0u;
+      } else if (rem < 32) {
+        kv_lo &= ((1u << rem) - 1u);
+        kv_hi = 0u;
+      } else if (rem < 64) {
+        kv_hi &= ((1u << (rem - 32)) - 1u);
+      }
+    }
+    return make_uint2(kv_lo, kv_hi);
+  };
+
+  // ===========================================================================
+  // ROLE 0: CONSUMER C0 (tid 0..255, 2 WS): S, dP, exp2, dS ONLY (64 acc regs!)
+  // ===========================================================================
+  if (tid < 256) {
+    int32_t const ws_id = (tid >> 7) & 1;
+    int32_t const q_r0  = ws_id * 64 + r_in16;
+
+    typename T::TiledMma_S_dP mma_s;
+    auto                      thr_s = mma_s.get_thread_slice(tid);
+
+    Tensor tSrQa  = thr_s.partition_fragment_A(sQa);
+    Tensor tSrKt  = thr_s.partition_fragment_B(sKt_16);
+    Tensor tSrdOa = thr_s.partition_fragment_A(sdOa);
+    Tensor tSrVt  = thr_s.partition_fragment_B(sVt_16);
+
+    uint2 const    kvb       = load_kv_bits();
+    uint32_t const kw_c      = (k_lane < 4) ? kvb.x : kvb.y;
+    int32_t const  ksh       = (k_lane & 3) * 8;
+    float4 const   k_bias_lo = make_float4((((kw_c >> (ksh + 0)) & 1u) ? 0.0f : -1e30f),
+                                         (((kw_c >> (ksh + 1)) & 1u) ? 0.0f : -1e30f),
+                                         (((kw_c >> (ksh + 2)) & 1u) ? 0.0f : -1e30f),
+                                         (((kw_c >> (ksh + 3)) & 1u) ? 0.0f : -1e30f));
+    float4 const   k_bias_hi = make_float4((((kw_c >> (ksh + 4)) & 1u) ? 0.0f : -1e30f),
+                                         (((kw_c >> (ksh + 5)) & 1u) ? 0.0f : -1e30f),
+                                         (((kw_c >> (ksh + 6)) & 1u) ? 0.0f : -1e30f),
+                                         (((kw_c >> (ksh + 7)) & 1u) ? 0.0f : -1e30f));
+
+    Tensor acc_s  = partition_fragment_C(mma_s, Shape<_128, _64>{});
+    Tensor acc_dp = partition_fragment_C(mma_s, Shape<_128, _64>{});
+    Tensor s_mn   = make_tensor(acc_s.data(), layout_acc_mn(mma_s, acc_s.layout()));
+    Tensor dp_mn  = make_tensor(acc_dp.data(), layout_acc_mn(mma_s, acc_dp.layout()));
+    static_assert(decltype(size<0>(s_mn))::value == 4 && decltype(size<1>(s_mn))::value == 8);
+
+    mutlass::arch::AsyncBarrier::wait(kBarKv16Full, 0u);
+
+    float const        sc      = params.softmax_scale;
+    float const        sc_log2 = params.softmax_scale_log2;
+    float const* const lse_bh  = params.ptr_lse_log2_m + int64_t(bh_q) * params.S_q;
+    float const* const del_bh  = params.ptr_delta_s + int64_t(bh_q) * params.S_q;
+    int32_t const      kc0     = k_tok0 + k_lane * 8;
+
+    uint32_t ph = 0u;
+    MUTLASS_PRAGMA_NO_UNROLL
+    for (int32_t s = 0; s < n_steps; ++s) {
+      int32_t const  qb      = params.k2q_indices[q0 + s];
+      uint32_t const ph_prev = ph ^ 1u;
+      int32_t const  q_tok0  = qb * 128;
+
+      float lse_r[4], del_r[4];
+      MUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < 4; ++i) {
+        int32_t const qt = q_tok0 + q_r0 + i * 16;
+        lse_r[i]         = (qt < params.S_q) ? lse_bh[qt] : 1e30f;
+        del_r[i]         = (qt < params.S_q) ? del_bh[qt] : 0.0f;
+      }
+
+      // 1. S = Qa @ Kt^T (full M=64 SQMMA x 2 K-steps)
+      mutlass::arch::AsyncTransactionBarrier::wait(kBarQaFull, ph);
+      mma_s.accumulate_ = MP31::SQMMA::ScaleOut::Zero;
+      mute::gemm(mma_s, tSrQa(_, _, _0{}), tSrKt(_, _, _0{}), acc_s);
+      mma_s.accumulate_ = MP31::SQMMA::ScaleOut::One;
+      mute::gemm(mma_s, tSrQa(_, _, _1{}), tSrKt(_, _, _1{}), acc_s);
+      bsa_mp31::warpsquad_commit_batch();
+
+      // 2. dP = dOa @ Vt^T (full M=64 SQMMA x 2 K-steps)
+      mutlass::arch::AsyncTransactionBarrier::wait(kBarDoaFull, ph);
+      mma_s.accumulate_ = MP31::SQMMA::ScaleOut::Zero;
+      mute::gemm(mma_s, tSrdOa(_, _, _0{}), tSrVt(_, _, _0{}), acc_dp);
+      mma_s.accumulate_ = MP31::SQMMA::ScaleOut::One;
+      mute::gemm(mma_s, tSrdOa(_, _, _1{}), tSrVt(_, _, _1{}), acc_dp);
+      bsa_mp31::warpsquad_commit_batch();
+
+      // Release Qa IMMEDIATELY -> Prod Warp 0 prefetches Qa[s+1] while dP+exp2+dS run!
+      bsa_mp31::warpsquad_wait<1>();
+      mutlass::arch::AsyncBarrier::arrive(kBarQaEmpty);
+
+      // 3. Softmax P = exp2(...) + store sPt + wake C_dV EARLY (OVERLAPPED with dP SQMMA!)
+      mutlass::arch::AsyncBarrier::wait(kBarPtEmpty, ph_prev);
+      MUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < 4; ++i) {
+        float4 plo = b4_fma_svv(sc_log2,
+                                make_float4(s_mn(i, _0{}), s_mn(i, _1{}), s_mn(i, _2{}), s_mn(i, _3{})),
+                                b4_add_sv(-lse_r[i], k_bias_lo));
+        float4 phi = b4_fma_svv(sc_log2,
+                                make_float4(s_mn(i, _4{}), s_mn(i, _5{}), s_mn(i, _6{}), s_mn(i, _7{})),
+                                b4_add_sv(-lse_r[i], k_bias_hi));
+        if constexpr (IsCausal) {
+          int32_t const qt = q_tok0 + q_r0 + i * 16;
+          plo.x            = (kc0 + 0 <= qt) ? plo.x : -1e30f;
+          plo.y            = (kc0 + 1 <= qt) ? plo.y : -1e30f;
+          plo.z            = (kc0 + 2 <= qt) ? plo.z : -1e30f;
+          plo.w            = (kc0 + 3 <= qt) ? plo.w : -1e30f;
+          phi.x            = (kc0 + 4 <= qt) ? phi.x : -1e30f;
+          phi.y            = (kc0 + 5 <= qt) ? phi.y : -1e30f;
+          phi.z            = (kc0 + 6 <= qt) ? phi.z : -1e30f;
+          phi.w            = (kc0 + 7 <= qt) ? phi.w : -1e30f;
+        }
+        mute::fast_exp2(plo, plo);
+        mute::fast_exp2(phi, phi);
+        s_mn(i, _0{})                                              = plo.x;
+        s_mn(i, _1{})                                              = plo.y;
+        s_mn(i, _2{})                                              = plo.z;
+        s_mn(i, _3{})                                              = plo.w;
+        s_mn(i, _4{})                                              = phi.x;
+        s_mn(i, _5{})                                              = phi.y;
+        s_mn(i, _6{})                                              = phi.z;
+        s_mn(i, _7{})                                              = phi.w;
+        *reinterpret_cast<uint4*>(&sPt(k_lane * 8, q_r0 + i * 16)) = pack8_direct_u4<Element>(plo, phi);
+      }
+      __threadfence_block();
+      mutlass::arch::AsyncBarrier::arrive(kBarPtFull);
+
+      // Release dOa IMMEDIATELY -> Prod Warp 0 prefetches dOa[s+1] while dS + S[s+1] run!
+      bsa_mp31::warpsquad_wait<0>();
+      mutlass::arch::AsyncBarrier::arrive(kBarDoaEmpty);
+
+      // 4. Compute dS row-by-row (minimal reg pressure!) & wake C_dK + C_dQ!
+      mutlass::arch::AsyncBarrier::wait(kBarDstEmpty, ph_prev);
+      mutlass::arch::AsyncBarrier::wait(kBarDsEmpty, ph_prev);
+      MUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < 4; ++i) {
+        float4 const p_lo  = make_float4(s_mn(i, _0{}), s_mn(i, _1{}), s_mn(i, _2{}), s_mn(i, _3{}));
+        float4 const p_hi  = make_float4(s_mn(i, _4{}), s_mn(i, _5{}), s_mn(i, _6{}), s_mn(i, _7{}));
+        float4 const d_neg = make_float4(-del_r[i], -del_r[i], -del_r[i], -del_r[i]);
+        float4 const ds_lo = b4_mul_vv(
+            p_lo, b4_fma_svv(sc, make_float4(dp_mn(i, _0{}), dp_mn(i, _1{}), dp_mn(i, _2{}), dp_mn(i, _3{})), d_neg));
+        float4 const ds_hi = b4_mul_vv(
+            p_hi, b4_fma_svv(sc, make_float4(dp_mn(i, _4{}), dp_mn(i, _5{}), dp_mn(i, _6{}), dp_mn(i, _7{})), d_neg));
+        uint4 const   pk                                 = pack8_direct_u4<Element>(ds_lo, ds_hi);
+        int32_t const qr                                 = q_r0 + i * 16;
+        *reinterpret_cast<uint4*>(&sdSt(k_lane * 8, qr)) = pk;
+        *reinterpret_cast<uint4*>(&sdS(qr, k_lane * 8))  = pk;
+      }
+      __threadfence_block();
+      mutlass::arch::AsyncBarrier::arrive(kBarDstFull);
+      mutlass::arch::AsyncBarrier::arrive(kBarDsFull);
+
+      ph = ph_prev;
+    }
+    return;
+  }
+
+  // ===========================================================================
+  // ROLE 1: CONSUMER C_dV (tid 256..383, 1 WS): dV += P^T @ dOb (64x128x64!)
+  // ===========================================================================
+  if (tid < 384) {
+    typename T::TiledMma_dV_dK mma_dv;
+    auto                       thr_dv = mma_dv.get_thread_slice(lane128);
+
+    Tensor tVrPt  = thr_dv.partition_fragment_A(sPt);
+    Tensor tVrdOb = thr_dv.partition_fragment_B(sdOb_h);
+
+    Tensor acc_dv = partition_fragment_C(mma_dv, Shape<_64, _128>{});
+    clear(acc_dv);
+    mma_dv.accumulate_ = MP31::SQMMA::ScaleOut::One;
+
+    uint32_t ph = 0u;
+    MUTLASS_PRAGMA_NO_UNROLL
+    for (int32_t s = 0; s < n_steps; ++s) {
+      mutlass::arch::AsyncBarrier::wait(kBarPtFull, ph);
+
+      // Half 0 (q = 0..63)
+      mutlass::arch::AsyncTransactionBarrier::wait(kBarDobFull, 0u);
+      mute::gemm(mma_dv, tVrPt(_, _, _0{}), tVrdOb(_, _, _0{}), acc_dv);
+      bsa_mp31::warpsquad_commit_batch();
+      bsa_mp31::warpsquad_wait<0>();
+      mutlass::arch::AsyncBarrier::arrive(kBarDobEmpty);
+
+      // Half 1 (q = 64..127)
+      mutlass::arch::AsyncTransactionBarrier::wait(kBarDobFull, 1u);
+      mute::gemm(mma_dv, tVrPt(_, _, _1{}), tVrdOb(_, _, _0{}), acc_dv);
+      bsa_mp31::warpsquad_commit_batch();
+      bsa_mp31::warpsquad_wait<0>();
+      mutlass::arch::AsyncBarrier::arrive(kBarDobEmpty);
+      mutlass::arch::AsyncBarrier::arrive(kBarPtEmpty);
+
+      ph ^= 1u;
+    }
+
+    // Epilogue: store dV [64_K, 128_D] from 1 WS
+    uint2 const kvb   = load_kv_bits();
+    Tensor      dv_mn = make_tensor(acc_dv.data(), layout_acc_mn(mma_dv, acc_dv.layout()));
+    static_assert(decltype(size<0>(dv_mn))::value == 4 && decltype(size<1>(dv_mn))::value == 16);
+    if (slot < 0) {
+      int64_t const bh_base = int64_t(bh_q) * params.S_kv * 128;
+      MUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < 4; ++i) {
+        int32_t const loc_r = i * 16 + r_in16;
+        int32_t const row   = k_tok0 + loc_r;
+        if (row < params.S_kv) {
+          uint32_t const kw   = (loc_r < 32) ? kvb.x : kvb.y;
+          float const    z    = (((kw >> (loc_r & 31)) & 1u) != 0u) ? 1.0f : 0.0f;
+          int64_t const  roff = bh_base + int64_t(row) * 128 + k_lane;
+          MUTLASS_PRAGMA_UNROLL
+          for (int j = 0; j < 16; ++j) {
+            params.ptr_dv[roff + j * 8] = f32_to_elem<Element>(dv_mn(i, j) * z);
+          }
+        }
+      }
+    } else {
+      float* const dst_p_out = params.ptr_part_dv + int64_t(slot) * (64 * 128);
+      MUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < 4; ++i) {
+        int32_t const  loc_r = i * 16 + r_in16;
+        uint32_t const kw    = (loc_r < 32) ? kvb.x : kvb.y;
+        float const    z     = (((kw >> (loc_r & 31)) & 1u) != 0u) ? 1.0f : 0.0f;
+        float* const   rptr  = dst_p_out + loc_r * 128 + k_lane;
+        MUTLASS_PRAGMA_UNROLL
+        for (int j = 0; j < 16; ++j) {
+          __stcs(rptr + j * 8, dv_mn(i, j) * z);
+        }
+      }
+    }
+    return;
+  }
+
+  // ===========================================================================
+  // ROLE 2: CONSUMER C_dK (tid 384..511, 1 WS): dK += dS^T @ Qb (64x128x64!)
+  // ===========================================================================
+  if (tid < 512) {
+    typename T::TiledMma_dV_dK mma_dk;
+    auto                       thr_dk = mma_dk.get_thread_slice(lane128);
+
+    Tensor tKrdSt = thr_dk.partition_fragment_A(sdSt);
+    Tensor tKrQb  = thr_dk.partition_fragment_B(sQb_h);
+
+    Tensor acc_dk = partition_fragment_C(mma_dk, Shape<_64, _128>{});
+    clear(acc_dk);
+    mma_dk.accumulate_ = MP31::SQMMA::ScaleOut::One;
+
+    uint32_t ph = 0u;
+    MUTLASS_PRAGMA_NO_UNROLL
+    for (int32_t s = 0; s < n_steps; ++s) {
+      mutlass::arch::AsyncBarrier::wait(kBarDstFull, ph);
+
+      // Half 0 (q = 0..63)
+      mutlass::arch::AsyncTransactionBarrier::wait(kBarQbFull, 0u);
+      mute::gemm(mma_dk, tKrdSt(_, _, _0{}), tKrQb(_, _, _0{}), acc_dk);
+      bsa_mp31::warpsquad_commit_batch();
+      bsa_mp31::warpsquad_wait<0>();
+      mutlass::arch::AsyncBarrier::arrive(kBarQbEmpty);
+
+      // Half 1 (q = 64..127)
+      mutlass::arch::AsyncTransactionBarrier::wait(kBarQbFull, 1u);
+      mute::gemm(mma_dk, tKrdSt(_, _, _1{}), tKrQb(_, _, _0{}), acc_dk);
+      bsa_mp31::warpsquad_commit_batch();
+      bsa_mp31::warpsquad_wait<0>();
+      mutlass::arch::AsyncBarrier::arrive(kBarQbEmpty);
+      mutlass::arch::AsyncBarrier::arrive(kBarDstEmpty);
+
+      ph ^= 1u;
+    }
+
+    // Epilogue: store dK [64_K, 128_D] from 1 WS
+    uint2 const kvb   = load_kv_bits();
+    Tensor      dk_mn = make_tensor(acc_dk.data(), layout_acc_mn(mma_dk, acc_dk.layout()));
+    static_assert(decltype(size<0>(dk_mn))::value == 4 && decltype(size<1>(dk_mn))::value == 16);
+    if (slot < 0) {
+      int64_t const bh_base = int64_t(bh_q) * params.S_kv * 128;
+      MUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < 4; ++i) {
+        int32_t const loc_r = i * 16 + r_in16;
+        int32_t const row   = k_tok0 + loc_r;
+        if (row < params.S_kv) {
+          uint32_t const kw   = (loc_r < 32) ? kvb.x : kvb.y;
+          float const    z    = (((kw >> (loc_r & 31)) & 1u) != 0u) ? 1.0f : 0.0f;
+          int64_t const  roff = bh_base + int64_t(row) * 128 + k_lane;
+          MUTLASS_PRAGMA_UNROLL
+          for (int j = 0; j < 16; ++j) {
+            params.ptr_dk[roff + j * 8] = f32_to_elem<Element>(dk_mn(i, j) * z);
+          }
+        }
+      }
+    } else {
+      float* const dst_p_out = params.ptr_part_dk + int64_t(slot) * (64 * 128);
+      MUTLASS_PRAGMA_UNROLL
+      for (int i = 0; i < 4; ++i) {
+        int32_t const  loc_r = i * 16 + r_in16;
+        uint32_t const kw    = (loc_r < 32) ? kvb.x : kvb.y;
+        float const    z     = (((kw >> (loc_r & 31)) & 1u) != 0u) ? 1.0f : 0.0f;
+        float* const   rptr  = dst_p_out + loc_r * 128 + k_lane;
+        MUTLASS_PRAGMA_UNROLL
+        for (int j = 0; j < 16; ++j) {
+          __stcs(rptr + j * 8, dk_mn(i, j) * z);
+        }
+      }
+    }
+    return;
+  }
+
+  // ===========================================================================
+  // ROLE 3: CONSUMER C_dQ (tid 512..767, 2 WS): dQ = dS @ K_32 + atomicAdd!
+  // ===========================================================================
+  {
+    int32_t const dq_tid = tid - 512;
+    int32_t const ws_id  = (dq_tid >> 7) & 1;
+    int32_t const q_r0   = ws_id * 64 + r_in16;
+
+    typename T::TiledMma_dQ mma_dq;
+    auto                    thr_dq = mma_dq.get_thread_slice(dq_tid);
+
+    Tensor tQrdS  = thr_dq.partition_fragment_A(sdS);
+    Tensor tQrK32 = thr_dq.partition_fragment_B(sK_32);
+
+    Tensor acc_dq = partition_fragment_C(mma_dq, Shape<_128, _128>{});
+    Tensor dq_mn  = make_tensor(acc_dq.data(), layout_acc_mn(mma_dq, acc_dq.layout()));
+    static_assert(decltype(size<0>(dq_mn))::value == 4 && decltype(size<1>(dq_mn))::value == 16);
+
+    mutlass::arch::AsyncTransactionBarrier::wait(kBarK32Full, 0u);
+
+    int64_t const      dq_bh_base = int64_t(bh_q) * params.S_q * 128;
+    int64_t const      row_bh     = int64_t(bh_q) * params.S_q;
+    float const* const lse_bh     = params.ptr_lse_log2_m + row_bh;
+
+    uint32_t ph = 0u;
+    MUTLASS_PRAGMA_NO_UNROLL
+    for (int32_t s = 0; s < n_steps; ++s) {
+      int32_t const qb     = params.k2q_indices[q0 + s];
+      int32_t const q_tok0 = qb * 128;
+
+      mutlass::arch::AsyncBarrier::wait(kBarDsFull, ph);
+      mma_dq.accumulate_ = MP31::SQMMA::ScaleOut::Zero;
+      mute::gemm(mma_dq, tQrdS, tQrK32, acc_dq);
+      bsa_mp31::warpsquad_commit_batch();
+      bsa_mp31::warpsquad_wait<0>();
+      mutlass::arch::AsyncBarrier::arrive(kBarDsEmpty);
+
+      if constexpr (UseBf2Atomic) {
+        MUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < 4; ++i) {
+          int32_t const qt = q_tok0 + q_r0 + i * 16;
+#if BWD5WS_SKIP_INV_ATOMIC
+          bool const ok = (qt < params.S_q) && (lse_bh[qt] < 1e29f);
+#else
+          bool const ok = (qt < params.S_q);
+#endif
+          if (ok) {
+            float* dst = params.ptr_dq_acc + (row_bh + qt) * 64 + k_lane;
+            MUTLASS_PRAGMA_UNROLL
+            for (int m = 0; m < 8; ++m) {
+              __mt_bfloat162 b2 = __floats2bfloat162_rn(dq_mn(i, 2 * m), dq_mn(i, 2 * m + 1));
+              float          pf;
+              __builtin_memcpy(&pf, &b2, 4);
+              __musa_atomic_add_bf32(dst + m * 8, pf);
+            }
+          }
+        }
+      } else {
+        MUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < 4; ++i) {
+          int32_t const qt = q_tok0 + q_r0 + i * 16;
+#if BWD5WS_SKIP_INV_ATOMIC
+          bool const ok = (qt < params.S_q) && (lse_bh[qt] < 1e29f);
+#else
+          bool const ok = (qt < params.S_q);
+#endif
+          if (ok) {
+            float* dst = params.ptr_dq_acc + dq_bh_base + int64_t(qt) * 128 + k_lane;
+            MUTLASS_PRAGMA_UNROLL
+            for (int j = 0; j < 16; ++j) {
+              atomicAdd(dst + j * 8, dq_mn(i, j));
+            }
+          }
+        }
+      }
+      ph ^= 1u;
+    }
+  }
+}
+
+template <class Element, bool IsCausal, bool UseBf2Atomic>
+static musaError_t launch_5ws_128x64_kernel(int32_t                         grid_nt,
+                                            Bwd128x64Params<Element> const& params,
+                                            musaStream_t                    stream) {
+  constexpr int kSmemBytes   = 192 * 1024;
+  static bool   attr_set[16] = {};
+  int           dev          = 0;
+  musaGetDevice(&dev);
+  int const d_idx = (dev >= 0 && dev < 16) ? dev : 0;
+  if (!attr_set[d_idx]) {
+    musaError_t aerr =
+        musaFuncSetAttribute(reinterpret_cast<const void*>(bwd_5ws_128x64_kernel<Element, IsCausal, UseBf2Atomic>),
+                             musaFuncAttributeMaxDynamicSharedMemorySize,
+                             kSmemBytes);
+    if (aerr != musaSuccess) return aerr;
+    attr_set[d_idx] = true;
+  }
+  bwd_5ws_128x64_kernel<Element, IsCausal, UseBf2Atomic><<<grid_nt, 896, kSmemBytes, stream>>>(params);
+  return musaGetLastError();
+}
+
+}  // namespace bwd_5ws
