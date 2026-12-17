@@ -217,9 +217,11 @@ def _stage1_kernel_name(
     activation: str,
     profile_mode: str,
     use_situ_linear: bool,
+    use_swiglu_scale: bool = False,
 ) -> str:
+    sw_tag = "_swscale1" if use_swiglu_scale else ""
     return _kernel_name(
-        f"mp{config.cc}_stage1_act{activation}_lin{int(use_situ_linear)}_{profile_mode}_v30_"
+        f"mp{config.cc}_stage1_act{activation}_lin{int(use_situ_linear)}{sw_tag}_{profile_mode}_v30_"
         f"dual_sync_barrier_c{_num_owner_ctas(config)}w3",
         config,
     )
@@ -231,10 +233,12 @@ def gen_prefill_stage1_spec(
     activation: str = "swiglu",
     profile_mode: str = "full",
     use_situ_linear: bool = False,
+    use_swiglu_scale: bool = False,
 ) -> JitSpec:
     kernel_config = _normalize_config(config)
     activation = _normalize_activation(activation)
     use_situ_linear = bool(use_situ_linear and activation == "situ")
+    use_swiglu_scale = bool(use_swiglu_scale and activation == "swiglu")
     _validate_stage1_profile_mode(profile_mode, kernel_config.num_l1_ring_tokens)
     owner_ctas = _num_owner_ctas(kernel_config)
     kernel_name = _stage1_kernel_name(
@@ -242,6 +246,7 @@ def gen_prefill_stage1_spec(
         activation,
         profile_mode,
         use_situ_linear,
+        use_swiglu_scale,
     )
     pool_tokens = _num_max_pool_tokens(kernel_config)
     l1_ring_tokens = _num_l1_ring_tokens(kernel_config)
@@ -269,6 +274,7 @@ def gen_prefill_stage1_spec(
         "smem_size": compute_smem_size + dispatch_scratch_size,
         "use_situ": activation == "situ",
         "use_situ_linear": use_situ_linear,
+        "use_swiglu_scale": use_swiglu_scale,
         "dispatch_only": profile_mode == "dispatch_only",
         "compute_only": profile_mode == "compute_only",
         "num_owner_ctas": owner_ctas,
@@ -328,12 +334,14 @@ def _load_prefill_stage1_module(
     activation: str,
     profile_mode: str,
     use_situ_linear: bool,
+    use_swiglu_scale: bool = False,
 ):
     return gen_prefill_stage1_spec(
         config,
         activation=activation,
         profile_mode=profile_mode,
         use_situ_linear=use_situ_linear,
+        use_swiglu_scale=use_swiglu_scale,
     ).build_and_load()
 
 
@@ -357,22 +365,26 @@ def get_prefill_stage1_module(
     activation: str = "swiglu",
     profile_mode: str = "full",
     use_situ_linear: bool = False,
+    use_swiglu_scale: bool = False,
 ):
     kernel_config = _normalize_config(config)
     activation = _normalize_activation(activation)
     use_situ_linear = bool(use_situ_linear and activation == "situ")
+    use_swiglu_scale = bool(use_swiglu_scale and activation == "swiglu")
     return (
         _stage1_kernel_name(
             kernel_config,
             activation,
             profile_mode,
             use_situ_linear,
+            use_swiglu_scale,
         ),
         _load_prefill_stage1_module(
             kernel_config,
             activation,
             profile_mode,
             use_situ_linear,
+            use_swiglu_scale,
         ),
     )
 

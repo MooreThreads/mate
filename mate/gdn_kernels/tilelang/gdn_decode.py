@@ -11,6 +11,8 @@ import tilelang
 import tilelang.language as T
 import torch
 
+from mate.execution_context import skip_kernel_launch_if_dry_run
+
 __all__ = ["run_gated_delta_rule_decode_vk_fp32"]
 
 _LOG2E = 1.4426950408889634
@@ -146,6 +148,8 @@ def _build_decode_fp32_vk_kernel_factory(
         )
     # Interleave two independent rows per warp only when the tile fits both.
     # The large-batch v_tile=4 configuration keeps the original row loop.
+    if v_tile % _WARPS:
+        raise ValueError(f"v_tile={v_tile} must be a multiple of {_WARPS}")
     row_pair = v_tile == 2 * _WARPS
     vec_size = dim_k // 32
 
@@ -196,7 +200,7 @@ def _build_decode_fp32_vk_kernel_factory(
             tilelang.PassConfigKey.TL_DISABLE_INDEX_TYPE_PROMOTION: True,
         },
         compile_flags=[
-            "-O3",
+            "-Od3",
             # Extra codegen flags mirroring the KDA decode kernel.
             "-fno-signed-zeros",
             "-fmusa-flush-denormals-to-zero",
@@ -666,16 +670,17 @@ def run_gated_delta_rule_decode_vk_fp32(
         use_identity_state_indices=use_identity_state_indices,
     )
 
-    kernel_fn(
-        q_arg,
-        k_arg,
-        v_arg,
-        A_log,
-        a_arg,
-        dt_bias,
-        b_arg,
-        float(scale),
-        state_indices_arg,
-        state,
-        output_arg,
-    )
+    if not skip_kernel_launch_if_dry_run():
+        kernel_fn(
+            q_arg,
+            k_arg,
+            v_arg,
+            A_log,
+            a_arg,
+            dt_bias,
+            b_arg,
+            float(scale),
+            state_indices_arg,
+            state,
+            output_arg,
+        )

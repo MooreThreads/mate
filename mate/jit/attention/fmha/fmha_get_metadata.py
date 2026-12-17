@@ -1,5 +1,6 @@
 import functools
 import math
+import os
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence
 
@@ -24,7 +25,9 @@ from ....execution_context import skip_kernel_launch_if_dry_run
 
 
 def _fmha_get_metadata_encode(config: Mapping[str, object]) -> str:
-    name_list = ["fmha_get_metadata"]
+    # Multi-CTA metadata now always carries the prefix; use a new AOT name so
+    # prebuilt v2 modules without that layout are never mixed with fwd v3.
+    name_list = ["fmha_get_metadata_v3"]
     head_ratio = config["head_ratio"]
     num_warps = config["num_warps"]
     name_list.append(f"{head_ratio}x{num_warps}")
@@ -372,10 +375,14 @@ def _fmha_get_metadata(
     )
     qhead_per_kvhead = num_heads_q // num_heads_kv
     kernel_packgqa = packgqa
+    if qkv_dtype == torch.float32 and torch.musa.get_device_capability() != (3, 1):
+        raise ValueError("TF32 attention scheduler metadata requires MP31")
     element_size = qkv_dtype.itemsize
 
     batch_rounded = round_multiple(batch_size, 4)
-    metadata = torch.empty((batch_rounded * 4), dtype=torch.int32, device="musa")
+    # Four per-batch arrays plus the valid m-block prefix, including multi-CTA.
+    metadata_size = batch_rounded * 4 + batch_rounded + 1
+    metadata = torch.empty(metadata_size, dtype=torch.int32, device="musa")
 
     (
         tile_m,
@@ -398,6 +405,7 @@ def _fmha_get_metadata(
         has_qv,
         qkv_dtype in _FP8_DTYPES,
         is_local and attention_chunk != 0,
+        is_causal=is_causal,
     )
 
     packgqa = (
@@ -426,6 +434,8 @@ def _fmha_get_metadata(
     fmha_metadata_impl = mod.get_function(dispatch_name)
 
     if not skip_kernel_launch_if_dry_run():
+        if os.getenv("MATE_ENABLE_BATCH_INVARIANT") == "1":
+            num_splits = 1
         fmha_metadata_impl(
             batch_size,
             num_heads_q,

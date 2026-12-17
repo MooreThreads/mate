@@ -1,7 +1,60 @@
 import torch
-from mate.utils import tensor_cache
+from mate.utils import cosize, tensor_cache
 import tilelang
 import tilelang.language as T
+
+_INT32_LIMIT = 1 << 31
+
+
+def tensor_byte_span(x: torch.Tensor) -> int:
+    """Return the byte span covered by ``x``'s view (empty -> 0, handles negative strides)."""
+    if x.numel() == 0:
+        return 0
+    return cosize(x.shape, tuple(abs(s) for s in x.stride())) * x.element_size()
+
+
+def needs_large_offsets(*tensors: torch.Tensor | None) -> bool:
+    """Return True when any tensor reaches >= 2 GiB span or >= 2^31 element stride.
+
+    The byte-span check guards ``-mtgpu-tiny-offset-hint=1`` (32-bit byte offsets)
+    and ``TL_DISABLE_INDEX_TYPE_PROMOTION`` (32-bit flat indices). The stride check
+    guards ``int32`` ``T.dynamic`` stride arguments passed to TMA descriptors even
+    when the corresponding dimension has size 1 (e.g. ``B=1`` with ``stride(0)>=2^31``).
+    """
+    for x in tensors:
+        if x is None or x.numel() == 0:
+            continue
+        if tensor_byte_span(x) >= _INT32_LIMIT:
+            return True
+        if any(abs(s) >= _INT32_LIMIT for s in x.stride()):
+            return True
+    return False
+
+
+def without_tiny_offset_hint(flags: list[str]) -> list[str]:
+    i = flags.index("-mtgpu-tiny-offset-hint=1")
+    assert flags[i - 1] == "-mllvm"
+    return flags[: i - 1] + flags[i + 1 :]
+
+
+def large_offset_pass_configs(pass_configs: dict) -> dict:
+    updated = dict(pass_configs)
+    updated[tilelang.PassConfigKey.TL_DISABLE_INDEX_TYPE_PROMOTION] = False
+    return updated
+
+
+@T.macro
+def _idx_i64(x):
+    return T.cast(x, "int64")
+
+
+@T.macro
+def _idx_passthrough(x):
+    return x
+
+
+def index_cast_macro(large_offsets: bool):
+    return _idx_i64 if large_offsets else _idx_passthrough
 
 
 @tensor_cache

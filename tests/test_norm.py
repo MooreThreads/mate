@@ -819,6 +819,16 @@ def test_fused_rmsnorm_silu(output_mode: str) -> None:
     torch.testing.assert_close(result.float() * scale, ref.float(), rtol=2e-2, atol=0.5)
 
 
+def test_fused_rmsnorm_silu_partial_block_override() -> None:
+    if not torch.musa.is_available():
+        pytest.skip("MUSA is not available")
+
+    input = torch.ones(3, 64, device="musa", dtype=torch.bfloat16)
+    weight = torch.ones(64, device=input.device, dtype=input.dtype)
+    with pytest.raises(ValueError, match="divide num_tokens"):
+        fused_rmsnorm_silu(input, weight, rows_per_block=2)
+
+
 def test_fused_rmsnorm_silu_mxfp8_zero_full_group() -> None:
     if not torch.musa.is_available():
         pytest.skip("MUSA is not available")
@@ -846,16 +856,19 @@ def test_fused_rmsnorm_silu_mxfp8_zero_full_group() -> None:
 
 
 @pytest.mark.parametrize(
-    "shape_mode, interleave, is_qk_norm, output_fp8, factor, low, high, attention_factor",
+    "num_heads, shape_mode, interleave, is_qk_norm, output_fp8, factor, low, high, attention_factor",
     [
-        ("3d", True, True, False, 1.0, 0.0, 0.0, 1.0),
-        ("3d", False, True, True, 1.0, 0.0, 0.0, 1.0),
-        ("2d", True, False, False, 1.0, 0.0, 0.0, 1.0),
-        ("2d", False, False, True, 1.0, 0.0, 0.0, 1.0),
-        ("3d", True, True, False, 1.1, 0.0, 2.0, 0.9),
+        (1, "3d", True, True, False, 1.0, 0.0, 0.0, 1.0),
+        (1, "3d", True, True, True, 1.0, 0.0, 0.0, 1.0),
+        (2, "3d", True, True, False, 1.0, 0.0, 0.0, 1.0),
+        (2, "3d", False, True, True, 1.0, 0.0, 0.0, 1.0),
+        (2, "2d", True, False, False, 1.0, 0.0, 0.0, 1.0),
+        (2, "2d", False, False, True, 1.0, 0.0, 0.0, 1.0),
+        (2, "3d", True, True, False, 1.1, 0.0, 2.0, 0.9),
     ],
 )
 def test_fused_qk_rmsnorm_rope(
+    num_heads: int,
     shape_mode: str,
     interleave: bool,
     is_qk_norm: bool,
@@ -875,9 +888,9 @@ def test_fused_qk_rmsnorm_rope(
     pph = 2
     ppw = 2
     seq_len = ppf * pph * ppw
-    num_heads_q = 2
-    num_heads_k = 2
-    num_heads_v = 2
+    num_heads_q = num_heads
+    num_heads_k = num_heads
+    num_heads_v = num_heads
     head_dim = 64
     num_frame_channels = 16
     num_height_channels = 16

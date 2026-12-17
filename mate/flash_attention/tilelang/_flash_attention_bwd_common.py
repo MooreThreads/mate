@@ -33,6 +33,7 @@ JIT_PASS_CONFIGS_PROMOTE_INDEX = _make_jit_pass_configs(
 )
 
 JIT_COMPILE_FLAGS = [
+    "--prec-div=false",
     # "-Od3",
     "-fmusa-flush-denormals-to-zero",
     "-fno-signed-zeros",

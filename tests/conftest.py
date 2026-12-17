@@ -233,6 +233,11 @@ def _item_path(item: pytest.Item, config: pytest.Config) -> str:
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--mega-gate-model-shapes",
+        action="store_true",
+        help="Run the full MegaGate model-shape sweep instead of the smoke cases.",
+    )
     dry_run_group = parser.getgroup("mate-dry-run")
     dry_run_group.addoption(
         "--dry-run",

@@ -96,6 +96,7 @@ from deep_gemm import (
     cublaslt_gemm_nt,
     cublaslt_gemm_tn,
     cublaslt_gemm_tt,
+    m_grouped_bf16_gemm_nn_contiguous,
     m_grouped_bf16_gemm_nt_contiguous,
     m_grouped_bf16_gemm_nt_masked,
     m_grouped_fp8_fp4_gemm_nt_contiguous,
@@ -113,6 +114,7 @@ from deep_gemm import (
     fp8_gemm_tn,
     fp8_gemm_tt,
     fp8_einsum,
+    mega_mhc,
     fp8_gemm_nt_skip_head_mid,
     tf32_hc_prenorm_gemm,
     get_paged_mqa_logits_metadata,
@@ -139,6 +141,7 @@ cuBLASLt-compatible GEMM:
 
 Grouped GEMM:
 
+- `m_grouped_bf16_gemm_nn_contiguous`
 - `m_grouped_bf16_gemm_nt_contiguous`
 - `m_grouped_bf16_gemm_nt_masked`
 - `m_grouped_fp8_fp4_gemm_nt_contiguous`
@@ -168,6 +171,10 @@ Einsum:
 HyperConnection prenorm GEMM:
 
 - `tf32_hc_prenorm_gemm`
+
+Fused MegaMHC:
+
+- `mega_mhc`
 
 MQA logits APIs:
 
@@ -207,9 +214,24 @@ expert segment and building `grouped_layout` for
 starting Python; the helper reads and caches the value on first use.
 
 The grouped wrapper uses the DeepGEMM 559d79f parameter names and order, while
-retaining MATE-only `alignment_m`, `backend`, and overlap parameters at the end
-of the signatures. PSUM and zero-padding layouts remain unsupported. The
-wrapper keeps runnable MATE defaults for unsupported capabilities.
+retaining MATE-only `alignment_m`, `backend`, `grouped_mode`, and overlap
+parameters at the end of the signatures. PSUM and zero-padding layouts remain
+unsupported. The wrapper keeps runnable MATE defaults for unsupported
+capabilities.
+
+For contiguous grouped GEMM on MP31 (`m_grouped_bf16_gemm_{nt,nn}_contiguous`
+and `m_grouped_fp8_gemm_{nt,nn}_contiguous`), all four APIs default to
+`grouped_mode="per_token"` to match DeepGEMM's `grouped_layout` contract.
+In `per_token` NN mode (`m_grouped_bf16_gemm_nn_contiguous` for BF16/FP16 and
+`m_grouped_fp8_gemm_nn_contiguous` for FP8 E4M3), `backend="auto"` dispatches
+zero-transpose to the MUTLASS NN kernels (`backend="mubin"` is unsupported for
+`per_token` NN). Passing `grouped_mode="per_expert"` routes to MATE's native
+unpadded `.mubin` kernels (`grouped_layout` is a contiguous `int32` tensor of
+shape `(num_experts,)` containing each expert's exact token count, with no
+`alignment_m` padding and no alignment gaps—distinct from `use_psum_layout`),
+supporting zero-transpose NN weights `b` of shape `(num_experts, K, N)` for
+BF16/FP16 and FP8 (`backend="auto"` / `"mubin"`). `grouped_mode="per_expert"`
+is unsupported with `backend="mutlass"`.
 
 The grouped `m_grouped_fp8_fp4_*` entry points dispatch FP8-by-FP8 operands to
 the existing FP8 path. FP8 E4M3 A plus packed E2M1 FP4 B dispatches to MATE's

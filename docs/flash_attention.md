@@ -122,6 +122,12 @@ while FP16/BF16 `D=129` and FP8 `D=130` are invalid. With `qv`, Q/K `D=128`
 and V `D=256` are alignment-valid, while either dimension equal to `130` is
 invalid. The `qv` path also requires V `D <= 512`.
 
+## TF32 on MP31
+
+Pass `torch.float32` Q, K, and V to the FlashAttention-3 wrapper on MP31 to use TF32 for QK and PV multiplication. The forward output and LSE use FP32. This path requires JIT compilation.
+
+Without `qv`, the selector supports Q/K and V dimensions up to 512. With `qv`, both dimensions must be divisible by 8, and the selected tile must fit within 192 KiB of shared memory. For example, `(256, 256)` with `qv` fits with one K/V stage, while `(512, 512)` exceeds the budget.
+
 ## Notes
 
 - This page summarizes the compatibility surface, not every internal kernel detail.

@@ -10,6 +10,7 @@ from typing import Optional, Tuple
 import torch
 
 from mate.api_logging import mate_api
+from mate.execution_context import is_fake_mode, skip_kernel_launch_if_dry_run
 from mate.gdn_kernels.tilelang import gdn_decode as gdn_decode_tilelang
 from mate.gdn_kernels.tilelang import gdn_mtp as gdn_mtp_tilelang
 
@@ -23,11 +24,16 @@ def _can_use_state_without_copy(state: torch.Tensor) -> bool:
         return True
     _, heads, dim_v, dim_k = state.shape
     # TME requires dense state blocks and 16-byte-aligned page addresses.
+    aligned = (
+        state.storage_offset() * state.element_size() % 16 == 0
+        if is_fake_mode()
+        else state.data_ptr() % 16 == 0
+    )
     return (
         state.stride()[1:] == (dim_v * dim_k, dim_k, 1)
         and state.stride(0) >= heads * dim_v * dim_k
         and state.stride(0) * state.element_size() % 16 == 0
-        and state.data_ptr() % 16 == 0
+        and aligned
     )
 
 
@@ -240,7 +246,7 @@ def _gated_delta_rule_decode_pretranspose_impl(
         use_qk_l2norm=use_qk_l2norm,
     )
 
-    if state_needs_copy:
+    if state_needs_copy and not skip_kernel_launch_if_dry_run():
         state.copy_(state_kernel)
 
     return output, state
@@ -355,7 +361,11 @@ def _gated_delta_rule_mtp_vk_fp32_impl(
         use_qk_l2norm=use_qk_l2norm,
     )
 
-    if not disable_state_update and state_needs_copy:
+    if (
+        not disable_state_update
+        and state_needs_copy
+        and not skip_kernel_launch_if_dry_run()
+    ):
         state.copy_(state_kernel)
 
     return output, state

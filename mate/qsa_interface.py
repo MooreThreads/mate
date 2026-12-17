@@ -586,8 +586,9 @@ def qsa_sparse_attention(
     semantics and the original dispatch path.
     ``assume_compact_blocks`` is an opt-in producer contract: set it only when
     the indexer guarantees valid block ids occupy a prefix of each row,
-    followed by `-1` padding, and every selected block is causally visible. It
-    selects compact dynamic prefill without scanning or reading back a proof.
+    followed by ``-1`` padding, and every selected block is causally visible.
+    Repeated blocks each contribute to attention. The device places the tail
+    after the selected prefix without reading the prefix length back to the host.
     TileLang dispatch accepts BF16/FP16 Q/K/V with D256, positive divisible
     Hq/Hkv and GQA groups up to 16. Q, K, V, indices, metadata and ``out`` may
     be sliced views with storage offsets. Nonoverlapping output is required;
@@ -599,14 +600,14 @@ def qsa_sparse_attention(
 
     Vector K/V gathers require unit feature stride and 16-byte alignment;
     unsupported layouts raise an error. Aligned outer K/V slices retain their
-    independent runtime strides. The regular prefill path requires contiguous
-    K/V; its WS variant supports aligned outer slices. Q/O head padding stays
+    independent runtime strides. Both regular and warp-specialized prefill
+    read interleaved four-dimensional K/V views in place. Q/O head padding stays
     inside the shared-memory compute tile. Native paths bind ``out`` directly;
     dense stores retain TME and sliced stores use LSU. Gate/output overlap and
     input/output overlap raise errors.
 
-    The structured TME prefill and WS specializations retain canonical
-    24/2/256 geometry; unsupported optional hints use the ordinary path. SplitKV
+    Only warp-specialized prefill requires 24/2/256 geometry. Both token and
+    structured prefill accept GQA groups up to 16 in regular mode. SplitKV
     accumulates and merges in FP32; partial output storage can use the input
     dtype. Its fused merge applies
     the gate in that merge; direct paths use an in-place TileLang post-op.

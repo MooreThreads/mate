@@ -20,7 +20,14 @@ from dataclasses import replace
 from typing import Any, Optional
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
 
+from ..execution_context import (
+    dry_run_context,
+    is_dry_run_enabled,
+    raise_complete_if_dry_run,
+    skip_kernel_launch_if_dry_run,
+)
 from ..testing.qsa import sparse_attention_reference, splitkv_merge_reference
 from .tilelang.qsa_core import (
     _qsa_core_kernel,
@@ -60,9 +67,12 @@ def _qsa_tensors_overlap(left, right):
     """Reject shared byte ranges, allowing disjoint views of one allocation."""
     if left.device != right.device or not left.numel() or not right.numel():
         return False
+    if isinstance(left, FakeTensor) or isinstance(right, FakeTensor):
+        if left.untyped_storage() is not right.untyped_storage():
+            return False
 
     def bounds(tensor):
-        start = tensor.data_ptr()
+        start = _qsa_address(tensor)
         offsets = [
             (size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())
         ]
@@ -77,8 +87,17 @@ def _qsa_tensors_overlap(left, right):
     return left_start < right_end and right_start < left_end
 
 
+def _qsa_address(tensor):
+    if isinstance(tensor, FakeTensor):
+        return tensor.storage_offset() * tensor.element_size()
+    return tensor.data_ptr()
+
+
 def _launch_qsa_kernel(kernel, *inputs, out=None, return_lse=False):
     """Bind caller-owned output directly; aliases require caller preparation."""
+    if skip_kernel_launch_if_dry_run():
+        kernel.adapter._get_executable(inputs[0].device)
+        return _empty_qsa_core_output(inputs[0], out, return_lse)
     if out is None:
         return kernel(*inputs)
     qsa_validate_writable_tensor(out)
@@ -92,6 +111,17 @@ def _launch_qsa_kernel(kernel, *inputs, out=None, return_lse=False):
     return out
 
 
+def _launch_qsa_split_kernel(kernel, *inputs, num_splits, partial_dtype):
+    if not skip_kernel_launch_if_dry_run():
+        return kernel(*inputs)
+    query = inputs[0]
+    kernel.adapter._get_executable(query.device)
+    return (
+        query.new_empty((num_splits, *query.shape), dtype=partial_dtype),
+        query.new_empty((num_splits, *query.shape[:-1]), dtype=torch.float32),
+    )
+
+
 def _qsa_core_layout_eligible(tensor, *, kv=False):
     """Require contiguous D lanes; KV vector loads also need 16-byte alignment."""
 
@@ -101,7 +131,7 @@ def _qsa_core_layout_eligible(tensor, *, kv=False):
         return False
     if kv:
         vector_elements = 16 // tensor.element_size()
-        return tensor.data_ptr() % 16 == 0 and all(
+        return _qsa_address(tensor) % 16 == 0 and all(
             size <= 1 or stride % vector_elements == 0
             for size, stride in zip(tensor.shape[:-1], tensor.stride()[:-1])
         )
@@ -146,7 +176,7 @@ def _empty_qsa_core_output(query, out, return_lse):
     output = out if out is not None else torch.empty_like(query)
     if return_lse:
         return output, torch.empty(
-            query.shape[:-1], dtype=torch.float32, device=query.device
+            output.shape[:-1], dtype=torch.float32, device=output.device
         )
     return output
 
@@ -347,16 +377,6 @@ def run_qsa_core_paged(
         page_size,
         flat_physical_metadata,
     )
-    # Paged addressing lets the same vectorized gather read a strided
-    # [pages, page_size, Hkv, D] view (vLLM's K|V-interleaved cache) in place.
-    strided_kv = not (key.is_contiguous() and value.is_contiguous())
-    if strided_kv:
-        key_arg, value_arg = key, value
-        kv_page_size = int(key.shape[1])
-    else:
-        key_arg = key.view(-1, kv_heads, 256)
-        value_arg = value.view(-1, kv_heads, 256)
-        kv_page_size = 0
     if (
         kv_heads == 1
         and group == 3
@@ -368,6 +388,7 @@ def run_qsa_core_paged(
         and flat_physical_metadata
     ):
         # Reuse the local-head TME pipeline without padding the input metadata.
+        key_arg, value_arg, kv_page_size = _prefill_kv_views(key, value)
         output = _launch_qsa_kernel(
             _qsa_core_paged_prefill_kernel(
                 block_n=block_n,
@@ -431,6 +452,19 @@ def _can_qsa_prefetch_next_descriptor(
     )
 
 
+def _prefill_kv_views(key, value, *, warp_specialized=False, kv_page_size=0):
+    """Keep page addressing for strided caches and flatten only dense pairs."""
+    if kv_page_size and kv_page_size != key.shape[1]:
+        raise ValueError("kv_page_size must match the paged cache dimension.")
+    if (
+        warp_specialized
+        or kv_page_size
+        or not (key.is_contiguous() and value.is_contiguous())
+    ):
+        return key, value, int(key.shape[1])
+    return key.flatten(0, 1), value.flatten(0, 1), 0
+
+
 def _validate_prefill_inputs(
     query,
     key,
@@ -442,21 +476,9 @@ def _validate_prefill_inputs(
     block_table,
     *,
     block_n,
-    allow_strided_kv,
     index_name,
 ):
     """Validate the shared paged prefill ABI without repairing input layouts."""
-    if query.ndim != 3 or int(query.shape[-1]) != 256:
-        raise ValueError("query must have shape [rows, Hq, 256].")
-    if key.ndim != 4 or int(key.shape[-1]) != 256:
-        raise ValueError("key must have shape [pages, page_size, Hkv, 256].")
-    if value.shape != key.shape:
-        raise ValueError("value must have the same shape as key.")
-    heads, kv_heads = int(query.shape[-2]), int(key.shape[-2])
-    if heads <= 0 or kv_heads <= 0 or heads % kv_heads or heads // kv_heads > 16:
-        raise ValueError(
-            "QSA prefill requires positive divisible Hq/Hkv with group <= 16."
-        )
     if (
         query.dtype not in (torch.bfloat16, torch.float16)
         or key.dtype != query.dtype
@@ -478,8 +500,6 @@ def _validate_prefill_inputs(
         block_n=block_n,
         index_name=index_name,
     )
-    if not allow_strided_kv and (not key.is_contiguous() or not value.is_contiguous()):
-        raise ValueError("regular QSA prefill requires contiguous K/V tensors.")
     if int(key.shape[0]) * page_size - 1 > torch.iinfo(torch.int32).max:
         raise ValueError("flattened physical-token metadata exceeds int32 range.")
     return page_size
@@ -496,7 +516,6 @@ def _prepare_prefill_metadata(
     block_table: torch.Tensor,
     *,
     block_n: int,
-    allow_strided_kv: bool = False,
 ):
     """Validate the paged ABI and pack valid entries as physical token ids."""
 
@@ -510,7 +529,6 @@ def _prepare_prefill_metadata(
         seq_lens,
         block_table,
         block_n=block_n,
-        allow_strided_kv=allow_strided_kv,
         index_name="token_indices",
     )
     num_tokens = int(token_indices.shape[-1])
@@ -545,7 +563,6 @@ def _prepare_prefill_block_metadata(
     omit_empty_tail: bool = False,
     compact_tail: bool = False,
     active_tile_marker: bool = False,
-    allow_strided_kv: bool = False,
     _full_blocks_proven: bool = False,
 ):
     """Pack complete QSA blocks and the current tail as one descriptor each.
@@ -565,7 +582,6 @@ def _prepare_prefill_block_metadata(
         seq_lens,
         block_table,
         block_n=block_n,
-        allow_strided_kv=allow_strided_kv,
         index_name="block_indices",
     )
     num_blocks = int(block_indices.shape[-1])
@@ -641,13 +657,6 @@ def run_qsa_core_paged_prefill(
     if out is not None:
         _validate_qsa_output(out, query)
 
-    if (
-        direct_async_gather
-        and not warp_specialized
-        and not kv_page_size
-        and (not key.is_contiguous() or not value.is_contiguous())
-    ):
-        raise ValueError("direct_async_gather requires contiguous K/V tensors")
     query, physical, _ = _prepare_prefill_metadata(
         query,
         key,
@@ -658,34 +667,32 @@ def run_qsa_core_paged_prefill(
         seq_lens,
         block_table,
         block_n=block_n,
-        allow_strided_kv=bool(warp_specialized or kv_page_size),
     )
-    paged_kv = bool(warp_specialized or kv_page_size)
+    key_arg, value_arg, kv_page_size = _prefill_kv_views(
+        key, value, warp_specialized=warp_specialized, kv_page_size=kv_page_size
+    )
     kv_heads = int(key.shape[-2])
     gqa_group_size = int(query.shape[-2]) // kv_heads
-    key_flat = key if paged_kv else key.view(-1, kv_heads, 256)
-    value_flat = value if paged_kv else value.view(-1, kv_heads, 256)
-    robust_size_bytes = key_flat.numel() * key_flat.element_size()
-    wide_address = bool(paged_kv or robust_size_bytes >= (1 << 31))
+    wide_address = bool(kv_page_size or key.numel() * key.element_size() >= (1 << 31))
     output = _launch_qsa_kernel(
         _qsa_core_paged_prefill_kernel(
             block_n=block_n,
             scale=float(scale) * _LOG2E,
             structured_microblocks=False,
             predecode_physical_ids=bool(predecode_physical_ids),
-            disable_index_type_promotion=not (wide_address or paged_kv),
+            disable_index_type_promotion=not wide_address,
             direct_async_gather=bool(direct_async_gather),
             use_tme_output=bool(use_tme_output),
             assume_full_blocks=bool(assume_full_blocks),
             warp_specialized=warp_specialized,
             kv_heads=kv_heads,
             gqa_group_size=gqa_group_size,
-            kv_page_size=int(key.shape[1]) if paged_kv else 0,
+            kv_page_size=kv_page_size,
             dtype_name=str(query.dtype).removeprefix("torch."),
         ),
         query,
-        key_flat,
-        value_flat,
+        key_arg,
+        value_arg,
         physical,
         out=out,
     )
@@ -750,13 +757,6 @@ def run_qsa_core_paged_prefill_blocks(
     if out is not None:
         _validate_qsa_output(out, query)
 
-    if (
-        direct_async_gather
-        and not warp_specialized
-        and not kv_page_size
-        and (not key.is_contiguous() or not value.is_contiguous())
-    ):
-        raise ValueError("direct_async_gather requires contiguous K/V tensors")
     query, descriptors, num_tokens = _prepare_prefill_block_metadata(
         query,
         key,
@@ -771,21 +771,20 @@ def run_qsa_core_paged_prefill_blocks(
         omit_empty_tail=omit_empty_tail,
         compact_tail=bool(compact_tail or compact_dynamic_tiles),
         active_tile_marker=bool(compact_dynamic_tiles),
-        allow_strided_kv=bool(warp_specialized or kv_page_size),
         _full_blocks_proven=_full_blocks_proven,
     )
-    paged_kv = bool(warp_specialized or kv_page_size)
+    key_arg, value_arg, kv_page_size = _prefill_kv_views(
+        key, value, warp_specialized=warp_specialized, kv_page_size=kv_page_size
+    )
     kv_heads = int(key.shape[-2])
     gqa_group_size = int(query.shape[-2]) // kv_heads
-    key_flat = key if paged_kv else key.view(-1, kv_heads, 256)
-    value_flat = value if paged_kv else value.view(-1, kv_heads, 256)
-    robust_size_bytes = key_flat.numel() * key_flat.element_size()
-    requires_wide = bool(paged_kv or robust_size_bytes >= (1 << 31))
+    robust_size_bytes = key.numel() * key.element_size()
+    requires_wide = bool(kv_page_size or robust_size_bytes >= (1 << 31))
     if wide_address is None:
         wide_address = requires_wide
     elif not wide_address and requires_wide:
         raise ValueError(
-            "wide_address=False is unsafe for a K/V buffer at or above 2 GiB."
+            "wide_address=False is unsafe for 4-D K/V or buffers at or above 2 GiB."
         )
     can_prefetch_descriptor = _can_qsa_prefetch_next_descriptor(
         num_tokens=int(num_tokens),
@@ -810,7 +809,7 @@ def run_qsa_core_paged_prefill_blocks(
         scale=float(scale) * _LOG2E,
         structured_microblocks=True,
         predecode_physical_ids=bool(predecode_physical_ids),
-        disable_index_type_promotion=not (wide_address or paged_kv),
+        disable_index_type_promotion=not wide_address,
         direct_async_gather=bool(direct_async_gather),
         use_tme_output=bool(use_tme_output),
         assume_full_blocks=bool(assume_full_blocks or omit_empty_tail),
@@ -823,10 +822,10 @@ def run_qsa_core_paged_prefill_blocks(
         warp_specialized=warp_specialized,
         kv_heads=kv_heads,
         gqa_group_size=gqa_group_size,
-        kv_page_size=int(key.shape[1]) if paged_kv else 0,
+        kv_page_size=kv_page_size,
         dtype_name=str(query.dtype).removeprefix("torch."),
     )
-    return _launch_qsa_kernel(kernel, query, key_flat, value_flat, descriptors, out=out)
+    return _launch_qsa_kernel(kernel, query, key_arg, value_arg, descriptors, out=out)
 
 
 def _prepare_qsa_paged_metadata(
@@ -845,15 +844,17 @@ def _prepare_qsa_paged_metadata(
     kernel = _qsa_prefill_metadata_kernel(
         page_size=page_size, structured_microblocks=False
     )
-    kernel.adapter._get_executable(token_indices.device)(
-        token_indices,
-        token_to_req,
-        query_positions,
-        seq_lens,
-        block_table,
-        physical,
-        num_pages,
-    )
+    executable = kernel.adapter._get_executable(token_indices.device)
+    if not skip_kernel_launch_if_dry_run():
+        executable(
+            token_indices,
+            token_to_req,
+            query_positions,
+            seq_lens,
+            block_table,
+            physical,
+            num_pages,
+        )
     if flat_physical_metadata:
         return physical, physical
     return physical // page_size, physical.clamp_min(0) % page_size
@@ -930,7 +931,8 @@ def run_qsa_core_paged_splitk(
         dtype_name=str(query.dtype).removeprefix("torch."),
         annotate_v_layout=False,
     )
-    partial_output, partial_lse = kernel(
+    partial_output, partial_lse = _launch_qsa_split_kernel(
+        kernel,
         query,
         key,
         value,
@@ -940,6 +942,8 @@ def run_qsa_core_paged_splitk(
         token_to_req,
         query_positions,
         seq_lens,
+        num_splits=num_splits,
+        partial_dtype=query.dtype if compact_partial_output else torch.float32,
     )
     return merge_qsa_core_paged_splitk(
         partial_output,
@@ -1009,6 +1013,8 @@ def merge_qsa_core_paged_splitk(
                 raise TypeError("gate must be float16, bfloat16, or float32.")
             gate_dtype_name = str(gate.dtype).removeprefix("torch.")
             inputs += (gate,)
+        if out is None and skip_kernel_launch_if_dry_run():
+            out = partial_output.new_empty(partial_output.shape[1:], dtype=result_dtype)
         return _launch_qsa_kernel(
             _qsa_core_splitk_merge_kernel(
                 num_splits,
@@ -1057,11 +1063,13 @@ def run_qsa_prefill_metadata_fused(
 
     if not (query.device.type == "musa"):
         raise ValueError("query must be on MUSA")
-    if query.dtype not in (torch.bfloat16, torch.float16) or tuple(query.shape[1:]) != (
-        24,
-        256,
+    if (
+        query.dtype not in (torch.bfloat16, torch.float16)
+        or query.ndim != 3
+        or query.shape[1] <= 0
+        or query.shape[2] != 256
     ):
-        raise TypeError("query must be BF16 or FP16 [rows, 24, 256]")
+        raise TypeError("query must be BF16 or FP16 [rows, Hq, 256] with Hq > 0")
     rows = int(query.shape[0])
     if block_indices.dtype != torch.int32 or block_indices.ndim != 2:
         raise TypeError("block_indices must be int32 [rows, num_blocks]")
@@ -1118,15 +1126,16 @@ def run_qsa_prefill_metadata_fused(
     descriptors = torch.empty(
         (rows, int(descriptor_groups)), dtype=torch.int32, device=query.device
     )
-    executable(
-        block_indices,
-        token_to_req,
-        query_positions,
-        seq_lens,
-        block_table,
-        descriptors,
-        int(num_physical_pages),
-    )
+    if not skip_kernel_launch_if_dry_run():
+        executable(
+            block_indices,
+            token_to_req,
+            query_positions,
+            seq_lens,
+            block_table,
+            descriptors,
+            int(num_physical_pages),
+        )
     return descriptors
 
 
@@ -1171,12 +1180,16 @@ def apply_qsa_gate_inplace(
         raise ValueError("query_positions must not overlap output.")
     if pack_heads is None:
         pack_heads = rows >= 48
-    _qsa_gate_kernel(
+    kernel = _qsa_gate_kernel(
         gate_dtype_name,
         bool(pack_heads),
         heads,
         str(output.dtype).removeprefix("torch."),
-    )(output, gate, query_positions)
+    )
+    if skip_kernel_launch_if_dry_run():
+        kernel.adapter._get_executable(output.device)
+    else:
+        kernel(output, gate, query_positions)
     return output
 
 
@@ -1528,7 +1541,9 @@ def physical_attention(
             if splits == 1 and not write_lse:
                 _launch_qsa_kernel(kernel, *arguments, out=out)
             else:
-                partial, partial_lse = kernel(*arguments)
+                partial, partial_lse = _launch_qsa_split_kernel(
+                    kernel, *arguments, num_splits=splits, partial_dtype=q.dtype
+                )
             if write_lse:
                 merge = _qsa_core_splitk_merge_kernel(
                     splits,
@@ -1536,9 +1551,12 @@ def physical_attention(
                     heads=int(q.shape[1]),
                     return_lse=True,
                 )
-                merge.adapter._get_executable(q.device)(partial, partial_lse, out, lse)
+                executable = merge.adapter._get_executable(q.device)
+                if not skip_kernel_launch_if_dry_run():
+                    executable(partial, partial_lse, out, lse)
             elif splits > 1:
                 merge_qsa_core_paged_splitk(partial, partial_lse, out=out)
+    raise_complete_if_dry_run()
     return (out, lse) if return_lse else out
 
 
@@ -1698,6 +1716,14 @@ def _validate_sparse_attention(inputs):
 
 
 def sparse_attention(inputs):
+    if inputs.backend == "tilelang" and is_dry_run_enabled():
+        with dry_run_context(allow_non_fake_inputs=True):
+            _prepare_and_run_sparse_attention(inputs)
+            raise_complete_if_dry_run()
+    return _prepare_and_run_sparse_attention(inputs)
+
+
+def _prepare_and_run_sparse_attention(inputs):
     inputs._prepare(inputs)
     inputs.out_flat = None
     if inputs.out is not None:
@@ -1808,16 +1834,7 @@ def _run_sparse_attention(inputs):
     if backend == "tilelang" and paged_eligible:
         fused_split_gate = gate if num_splits > 1 and not return_lse else None
         if num_splits == 1 and not return_lse:
-            contiguous_kv = key.is_contiguous() and value.is_contiguous()
-            # A paged 4-D view with unit feature stride is read in place by the
-            # same direct-gather producer; no flattening or copy is needed.
-            paged_strided = (
-                not contiguous_kv
-                and key.ndim == 4
-                and key.stride(-1) == 1
-                and value.stride(-1) == 1
-            )
-            tme_prefill = (contiguous_kv or paged_strided) and _use_qsa_tme_prefill(
+            tme_prefill = _use_qsa_tme_prefill(
                 int(metadata.flat.shape[0]),
                 int(indices.shape[-1]),
                 num_splits,
@@ -1842,10 +1859,8 @@ def _run_sparse_attention(inputs):
                     "out": inputs.out_flat,
                 }
                 if not warp_specialized:
-                    prefill_kwargs["direct_async_gather"] = bool(
-                        contiguous_kv or paged_strided
-                    )
-                    if paged_strided:
+                    prefill_kwargs["direct_async_gather"] = True
+                    if not (key.is_contiguous() and value.is_contiguous()):
                         prefill_kwargs["kv_page_size"] = int(key.shape[1])
                 if structured_prefill:
                     if not warp_specialized:

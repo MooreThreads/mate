@@ -56,7 +56,7 @@ DeepGEMM Lightning Indexer
 ``fp8_mqa_logits`` and ``fp8_paged_mqa_logits`` accept
 ``logits_dtype=torch.bfloat16`` in addition to the default
 ``torch.float32``. Any other dtype is rejected. On MP31, ``fp8_mqa_logits``
-does not accept packed int32 scales, which are MP32-only.
+does not accept packed int32 scales.
 
 .. autofunction:: fp8_einsum
 .. autofunction:: tf32_hc_prenorm_gemm

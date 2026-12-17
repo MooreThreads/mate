@@ -9,7 +9,6 @@
 #include <type_traits>
 
 #include "mate/flat/flat_options.hpp"
-#include "mate/flat/kda/kda_arch_traits.hpp"
 #include "mate/flat/kda/kernel/chunk_kda_tile_scheduler.hpp"
 
 namespace mate::flat::kda {
@@ -31,14 +30,11 @@ struct ChunkKdaPrepareKernel {
   static constexpr int SharedStorageSize  = CollectivePrepare::SharedStorageSize;
   static constexpr int SmemAlignmentBytes = CollectivePrepare::SmemAlignmentBytes;
   // Resident prepare CTAs per MP. The persistent K1 launch sizes its metadata
-  // workspace at KDA_MP{31,32}_PREPARE_CTAS_PER_MP * num_mps and hands one range
+  // workspace at KDA_MP31_PREPARE_CTAS_PER_MP * num_mps and hands one range
   // descriptor to each resident prepare CTA, but declaring that occupancy here
   // is counter-productive: __launch_bounds__' second argument is a scheduler
   // target, not a cap, and naming a target makes the scheduler reshuffle into a
-  // schedule that spills (asking MP32 for eight CTAs cost 16 bytes of spill).
-  // Left unconstrained the kernel lands on the resident count anyway: 75
-  // registers / 6 CTAs on MP31 (capped by shared memory) and 62 registers /
-  // 8 CTAs on MP32, nothing spilled on either.
+  // schedule that spills.
   static constexpr uint32_t MinBlocksPerMultiprocessor = 1;
   static constexpr int      MaxThreadsPerBlock         = CollectivePrepare::NumThreadsPerBlock;
 
@@ -92,10 +88,7 @@ struct ChunkKdaPrepareKernel {
 
     mutlass::arch::allocate_async_barriers(sizeof(BarrierStorage));
     BarrierStorage* barrier_storage = reinterpret_cast<BarrierStorage*>(0);
-    if constexpr (arch_traits<ArchTag>::is_mp32) {
-      CollectivePrepare::init_stage_barriers(barrier_storage, thread_idx);
-    }
-    Pipeline pipeline(barrier_storage);
+    Pipeline        pipeline(barrier_storage);
 
     __syncthreads();
 

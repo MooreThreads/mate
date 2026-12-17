@@ -1,3 +1,6 @@
+import sys
+from pathlib import Path
+
 import torch
 import mate
 import pytest
@@ -560,6 +563,342 @@ def test_m_grouped_bf16_gemm_nt_contiguous(
 
     d = torch.where((m_indices == -1).unsqueeze(1), torch.zeros_like(d), d)
     torch.testing.assert_close(d, ref_d, rtol=5e-3, atol=5e-3)
+
+
+def _import_deep_gemm_wrapper():
+    wrapper_dir = str(Path(__file__).resolve().parents[1] / "wrappers" / "DeepGEMM")
+    if wrapper_dir not in sys.path:
+        sys.path.insert(0, wrapper_dir)
+    import deep_gemm
+
+    return deep_gemm
+
+
+@supported_musa_compute_capability([31])
+@pytest.mark.parametrize("ms_per_group", [[128, 333], [256, 444, 128]])
+@pytest.mark.parametrize("data_type", [torch.bfloat16, torch.half])
+@pytest.mark.parametrize("alignment_m", [128, 256])
+@pytest.mark.parametrize("backend", ["auto", "mutlass"])
+def test_m_grouped_bf16_gemm_nn_contiguous_per_token(
+    ms_per_group, data_type, alignment_m, backend
+):
+    deep_gemm = _import_deep_gemm_wrapper()
+    n, k = 4096, 2048
+    num_expert = len(ms_per_group)
+    aligned_ms = [align(group_m, alignment_m) for group_m in ms_per_group]
+    m = sum(aligned_ms)
+
+    a = torch.rand((m, k), device="musa", dtype=data_type)
+    b = torch.rand((num_expert, k, n), device="musa", dtype=data_type)
+    m_indices = torch.full((m,), -1, device="musa", dtype=torch.int32)
+    d = torch.empty((m, n), device="musa", dtype=data_type)
+    ref_d = torch.zeros((m, n), device="musa", dtype=torch.float)
+
+    m_base = 0
+    for i, group_m in enumerate(ms_per_group):
+        rows = slice(m_base, m_base + group_m)
+        m_indices[rows] = i
+        ref_d[rows] = torch.matmul(a[rows].float(), b[i].float())
+        m_base += aligned_ms[i]
+
+    deep_gemm.m_grouped_bf16_gemm_nn_contiguous(
+        a,
+        b,
+        d,
+        grouped_layout=m_indices,
+        alignment_m=alignment_m,
+        backend=backend,
+    )
+    d = torch.where((m_indices == -1).unsqueeze(1), torch.zeros_like(d), d)
+    torch.testing.assert_close(d.float(), ref_d, rtol=5e-3, atol=5e-3)
+
+
+@supported_musa_compute_capability([31])
+@pytest.mark.parametrize("ms_per_group", [[333, 444], [128, 256, 64, 512]])
+@pytest.mark.parametrize("data_type", [torch.bfloat16, torch.half])
+@pytest.mark.parametrize("backend", ["auto", "mubin"])
+def test_m_grouped_bf16_gemm_nn_contiguous(ms_per_group, data_type, backend):
+    deep_gemm = _import_deep_gemm_wrapper()
+    n, k = 4096, 2048
+    num_expert = len(ms_per_group)
+    m = sum(ms_per_group)
+
+    a = torch.rand((m, k), device="musa", dtype=data_type)
+    b = torch.rand((num_expert, k, n), device="musa", dtype=data_type)
+    m_indices = torch.tensor(ms_per_group, device="musa", dtype=torch.int32)
+    d = torch.empty((m, n), device="musa", dtype=data_type)
+    ref_d = torch.zeros((m, n), device="musa", dtype=torch.float)
+
+    m_base = 0
+    for i, group_m in enumerate(ms_per_group):
+        rows = slice(m_base, m_base + group_m)
+        ref_d[rows] = torch.matmul(a[rows].float(), b[i].float())
+        m_base += group_m
+
+    deep_gemm.m_grouped_bf16_gemm_nn_contiguous(
+        a,
+        b,
+        d,
+        grouped_layout=m_indices,
+        backend=backend,
+        grouped_mode="per_expert",
+    )
+    torch.testing.assert_close(d.float(), ref_d, rtol=5e-3, atol=5e-3)
+
+
+@supported_musa_compute_capability([31])
+@pytest.mark.parametrize("data_type", [torch.bfloat16, torch.half])
+@pytest.mark.parametrize("backend", ["auto", "mubin"])
+def test_m_grouped_bf16_gemm_nt_contiguous_per_expert(data_type, backend):
+    deep_gemm = _import_deep_gemm_wrapper()
+    ms_per_group = [333, 444, 128]
+    n, k = 4096, 2048
+    num_expert = len(ms_per_group)
+    m = sum(ms_per_group)
+
+    a = torch.rand((m, k), device="musa", dtype=data_type)
+    b = torch.rand((num_expert, n, k), device="musa", dtype=data_type)
+    m_indices = torch.tensor(ms_per_group, device="musa", dtype=torch.int32)
+    d = torch.empty((m, n), device="musa", dtype=data_type)
+    ref_d = torch.zeros((m, n), device="musa", dtype=torch.float)
+
+    m_base = 0
+    for i, group_m in enumerate(ms_per_group):
+        rows = slice(m_base, m_base + group_m)
+        ref_d[rows] = torch.matmul(a[rows].float(), b[i].t().float())
+        m_base += group_m
+
+    deep_gemm.m_grouped_bf16_gemm_nt_contiguous(
+        a,
+        b,
+        d,
+        grouped_layout=m_indices,
+        backend=backend,
+        grouped_mode="per_expert",
+    )
+    torch.testing.assert_close(d.float(), ref_d, rtol=5e-3, atol=5e-3)
+
+
+@supported_musa_compute_capability([31])
+@pytest.mark.parametrize("a_fp8_type", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("b_fp8_type", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.half])
+@pytest.mark.parametrize("backend", ["auto", "mubin"])
+def test_m_grouped_fp8_gemm_nn_contiguous_per_expert(
+    a_fp8_type, b_fp8_type, out_dtype, backend
+):
+    deep_gemm = _import_deep_gemm_wrapper()
+    ms_per_group = [333, 444]
+    n, k = 4096, 2048
+    quant_tile = 128
+    recipe = (1, quant_tile, quant_tile)
+    num_expert = len(ms_per_group)
+    m = sum(ms_per_group)
+
+    a = torch.rand((m, k), device="musa", dtype=torch.float)
+    b = torch.rand((num_expert, n, k), device="musa", dtype=torch.float)
+    m_indices = torch.tensor(ms_per_group, device="musa", dtype=torch.int32)
+    d = torch.empty((m, n), device="musa", dtype=out_dtype)
+    ref_d = torch.zeros((m, n), device="musa", dtype=torch.float)
+
+    fp8_a, scale_a = group_quantize_fp8(
+        a,
+        (m, k // quant_tile),
+        (1, quant_tile),
+        a_fp8_type,
+        "K",
+    )
+    fp8_b, scale_b = group_quantize_fp8(
+        b,
+        (num_expert, n // quant_tile, k // quant_tile),
+        (1, quant_tile, quant_tile),
+        b_fp8_type,
+        "K",
+    )
+
+    dequant_a = group_dequantize_fp8(fp8_a, scale_a, "K")
+    dequant_b = group_dequantize_fp8(fp8_b, scale_b, "K")
+    m_base = 0
+    for group, group_m in enumerate(ms_per_group):
+        rows = slice(m_base, m_base + group_m)
+        ref_d[rows] = torch.matmul(dequant_a[rows], dequant_b[group].t())
+        m_base += group_m
+
+    deep_gemm.m_grouped_fp8_gemm_nn_contiguous(
+        (fp8_a, scale_a),
+        (fp8_b.transpose(1, 2).contiguous(), scale_b.transpose(1, 2)),
+        d,
+        grouped_layout=m_indices,
+        recipe=recipe,
+        backend=backend,
+        grouped_mode="per_expert",
+    )
+    torch.testing.assert_close(d.float(), ref_d, rtol=5e-3, atol=5e-3)
+
+
+def test_m_grouped_nn_and_per_expert_dispatch_and_validation(monkeypatch):
+    deep_gemm = _import_deep_gemm_wrapper()
+    import deep_gemm.interface as dg_interface
+    import mate.deep_gemm as mate_dg
+    import mate.gemm as mate_gemm
+
+    assert "m_grouped_bf16_gemm_nn_contiguous" in deep_gemm.__all__
+
+    calls = []
+
+    def fake_16bit(*args, **kwargs):
+        calls.append(("16bit", args, kwargs))
+        return args[3]
+
+    def fake_8bit(*args, **kwargs):
+        calls.append(("8bit", args, kwargs))
+        return args[3]
+
+    a16 = torch.empty((6, 16), dtype=torch.bfloat16)
+    b16_nn = torch.empty((2, 16, 32), dtype=torch.bfloat16)
+    b16_nt = torch.empty((2, 32, 16), dtype=torch.bfloat16)
+    d16 = torch.empty((6, 32), dtype=torch.bfloat16)
+    counts = torch.tensor([2, 4], dtype=torch.int32)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dg_interface, "ragged_m_moe_gemm_16bit", fake_16bit)
+        deep_gemm.m_grouped_bf16_gemm_nn_contiguous(a16, b16_nn, d16, counts)
+        assert calls[-1][0] == "16bit"
+        assert calls[-1][1][1] is b16_nn
+        assert calls[-1][2]["gemm_mode"] == "per_token"
+        assert calls[-1][2]["major_a_mode"] == "K"
+        assert calls[-1][2]["major_b_mode"] == "N"
+        assert calls[-1][2]["alignment_m"] == 128
+
+        deep_gemm.m_grouped_bf16_gemm_nn_contiguous(
+            a16, b16_nn, d16, counts, grouped_mode="per_expert"
+        )
+        assert calls[-1][0] == "16bit"
+        assert calls[-1][1][1] is b16_nn
+        assert calls[-1][2]["gemm_mode"] == "per_expert"
+        assert calls[-1][2]["major_a_mode"] == "K"
+        assert calls[-1][2]["major_b_mode"] == "N"
+        assert calls[-1][2]["alignment_m"] is None
+
+        deep_gemm.m_grouped_bf16_gemm_nt_contiguous(
+            a16, b16_nt, d16, counts, grouped_mode="per_expert"
+        )
+        assert calls[-1][2]["gemm_mode"] == "per_expert"
+        assert calls[-1][2]["alignment_m"] is None
+
+    a8 = (
+        torch.empty((6, 384), dtype=torch.float8_e4m3fn),
+        torch.ones((6, 3), dtype=torch.float32),
+    )
+    b8_nn = (
+        torch.empty((2, 384, 256), dtype=torch.float8_e4m3fn),
+        torch.ones((2, 2, 3), dtype=torch.float32).transpose(1, 2),
+    )
+    b8_nt = (
+        torch.empty((2, 256, 384), dtype=torch.float8_e4m3fn),
+        torch.ones((2, 2, 3), dtype=torch.float32),
+    )
+    assert not b8_nn[1].is_contiguous()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mate_dg, "ragged_m_moe_gemm_8bit", fake_8bit)
+        deep_gemm.m_grouped_fp8_gemm_nn_contiguous(
+            a8, b8_nn, d16, counts, grouped_mode="per_expert"
+        )
+        assert calls[-1][0] == "8bit"
+        assert calls[-1][1][1][0] is b8_nn[0]
+        assert calls[-1][1][1][1].is_contiguous()
+        assert calls[-1][2]["gemm_mode"] == "per_expert"
+        assert calls[-1][2]["major_a_mode"] == "K"
+        assert calls[-1][2]["major_b_mode"] == "N"
+        assert calls[-1][2]["alignment_m"] is None
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dg_interface, "ragged_m_moe_gemm_8bit", fake_8bit)
+        deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
+            a8, b8_nt, d16, counts, grouped_mode="per_expert"
+        )
+        assert calls[-1][2]["gemm_mode"] == "per_expert"
+        assert calls[-1][2]["alignment_m"] is None
+
+    with pytest.raises(ValueError, match="W4A8"):
+        deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
+            a8,
+            (
+                torch.empty((2, 256, 64), dtype=torch.int8),
+                torch.ones((2, 256, 4), dtype=torch.uint8),
+            ),
+            d16,
+            counts,
+            grouped_mode="per_expert",
+        )
+
+    with pytest.raises(ValueError, match="mutlass"):
+        deep_gemm.m_grouped_bf16_gemm_nn_contiguous(
+            a16, b16_nn, d16, counts, backend="mubin"
+        )
+
+    with pytest.raises(ValueError, match="mutlass"):
+        mate_dg.m_grouped_bf16_gemm_nn_contiguous(
+            a16, b16_nn, d16, counts, backend="mubin"
+        )
+
+    from mate.jit.gemm.deep_gemm.gemm import (
+        GEMM_TYPE_M_GROUPED_CONTIGUOUS,
+        select_deep_gemm_gemm_config,
+    )
+
+    for kind in ("bf16", "fp16"):
+        assert (
+            select_deep_gemm_gemm_config(
+                kind=kind,
+                gemm_type=GEMM_TYPE_M_GROUPED_CONTIGUOUS,
+                config_m=512,
+                alignment_m=128,
+            ).tile_m
+            == 128
+        )
+        assert (
+            select_deep_gemm_gemm_config(
+                kind=kind,
+                gemm_type=GEMM_TYPE_M_GROUPED_CONTIGUOUS,
+                config_m=512,
+                alignment_m=256,
+            ).tile_m
+            == 256
+        )
+
+    with pytest.raises(ValueError, match="mutlass"):
+        mate_gemm.ragged_m_moe_gemm_16bit(
+            a16,
+            b16_nn,
+            counts,
+            d16,
+            gemm_mode="per_expert",
+            major_b_mode="N",
+            backend="mutlass",
+        )
+
+    with pytest.raises(ValueError, match="mutlass"):
+        mate_gemm.ragged_m_moe_gemm_8bit(
+            a8,
+            (b8_nn[0], b8_nn[1].contiguous()),
+            counts,
+            d16,
+            gemm_mode="per_expert",
+            major_b_mode="N",
+            backend="mutlass",
+        )
+
+    with pytest.raises(ValueError, match="K-major A"):
+        mate_gemm.ragged_m_moe_gemm_16bit(
+            a16, b16_nt, counts, d16, gemm_mode="per_token", major_a_mode="M"
+        )
+
+    with pytest.raises(ValueError, match="K-major A"):
+        mate_gemm.ragged_m_moe_gemm_8bit(
+            a8, b8_nt, counts, d16, gemm_mode="per_token", major_a_mode="M"
+        )
 
 
 def get_m_grouped_gemm_nt_masked_cases():

@@ -6,6 +6,7 @@
 #include <mute/tensor.hpp>
 #include <mutlass/gemm/collective/collective_builder.hpp>
 
+#include "../../common/barrier_mp31.hpp"
 #include "../../common/mma_mp31_sqmma.hpp"
 #include "../../common/numeric_conversion.hpp"
 #include "block_info.hpp"
@@ -66,7 +67,10 @@ template <class Element_,
           int  NumPVConsumers_ = NumQKConsumers_,
           int  TileHeadDim_    = 0>
 struct Mp31FmhaFwdTmeWarpSpecialized {
-  using Element            = Element_;
+  using Element = Element_;
+  // Keep caller storage and scalar arithmetic in FP32; only MMA operands use TF32.
+  using ElementAMma        = mute::conditional_t<mute::is_same_v<Element, float>, mute::tfloat32_t, Element>;
+  using ElementBMma        = ElementAMma;
   using ElementAccumulator = ElementAccumulator_;
   using ElementSink        = mutlass::bfloat16_t;
 
@@ -161,7 +165,25 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
       UseLSULoadQ || UseLSULoadK || UseLSULoadV ? mutlass::NumThreadsPerWarpSquad : mutlass::NumThreadsPerWarp;
   static constexpr bool SingleProducerWarp = NumProducerThreads == mutlass::NumThreadsPerWarp;
 
-  static constexpr bool IntraWarpSquadOverlap = !HasQv || (InKernelTranspose && StagesV_ >= 2);
+#if defined(MATE_FMHA_DISABLE_V_GUARD)
+  static constexpr bool ClearVarlenVTail = false;
+#else
+  static constexpr bool ClearVarlenVTail = HasCuseqlensK || HasSequsedK || IsPagedKV;
+#endif
+  static constexpr int NumVTailClearBarriers = ClearVarlenVTail ? mate::Mp31AsyncBarrier::NumBarriers : 0;
+
+  // A tiled K/V pipeline can fill with K[next] before all V[first] chunks arrive.
+  // Use the per-chunk PV path when the guarded prologue cannot reserve them together.
+  static constexpr bool GuardNeedsChunkedPV =
+      ClearVarlenVTail && IsHeadDimTiled && !HasQv && QKIterations + PVIterations > StagesV_;
+  static constexpr bool IntraWarpSquadOverlap =
+      !GuardNeedsChunkedPV && (!HasQv || (InKernelTranspose && StagesV_ >= 2));
+
+#if defined(MATE_ENABLE_BATCH_INVARIANT)
+  static constexpr bool QvBeforeQk = InKernelTranspose && !OnlyQv;
+#else
+  static constexpr bool QvBeforeQk = false;
+#endif
 
   static constexpr bool IsMmaPvRS = false;
 
@@ -183,6 +205,7 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
   static constexpr int MaxBarPerStageRatio = IsHeadDimTiled ? 2 : 4;
 
   static constexpr int AdditionalBarrier = static_cast<int>(FwdNamedBarriers::NumFwdNamedBarriers) +
+                                           NumVTailClearBarriers +
                                            static_cast<int>(mutlass::arch::AsyncBarrier::ReservedAsyncBarrierCount);
 
   using BarPerStageRatioHelper =
@@ -253,16 +276,16 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
 
   using AtomLayoutQK = Layout<Shape<Int<NumQKConsumers>, _1, _1>>;
 
-  using TiledMmaQK = decltype(mute::make_tiled_mma(mute::MP31::SQMMA::ss_op_selector<Element,
-                                                                                     Element,
+  using TiledMmaQK = decltype(mute::make_tiled_mma(mute::MP31::SQMMA::ss_op_selector<ElementAMma,
+                                                                                     ElementBMma,
                                                                                      ElementAccumulator,
                                                                                      TileShapeQKD,
                                                                                      TCE::Major::K,
                                                                                      TCE::Major::K,
                                                                                      Int<TileM / NumQKConsumers>>(),
                                                    AtomLayoutQK{}));
-  using TiledMmaQv = decltype(mute::make_tiled_mma(mute::MP31::SQMMA::ss_op_selector<Element,
-                                                                                     Element,
+  using TiledMmaQv = decltype(mute::make_tiled_mma(mute::MP31::SQMMA::ss_op_selector<ElementAMma,
+                                                                                     ElementBMma,
                                                                                      ElementAccumulator,
                                                                                      TileShapeQvD,
                                                                                      TCE::Major::K,
@@ -272,8 +295,8 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
 
   using AtomLayoutPV = Layout<Shape<Int<NumPVConsumers>, _1, _1>>;
 
-  using TiledMmaPV = decltype(mute::make_tiled_mma(mute::MP31::SQMMA::ss_op_selector<Element,
-                                                                                     Element,
+  using TiledMmaPV = decltype(mute::make_tiled_mma(mute::MP31::SQMMA::ss_op_selector<ElementAMma,
+                                                                                     ElementBMma,
                                                                                      ElementAccumulator,
                                                                                      TileShapePDV,
                                                                                      TCE::Major::K,
@@ -281,6 +304,15 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
                                                                                      Int<TileM / NumPVConsumers>>(),
                                                    AtomLayoutPV{}));
 
+  // Check the instruction traits as well as the storage-to-MMA mapping.
+  static_assert(!mute::is_same_v<Element, float> || (mute::is_same_v<typename TiledMmaQK::ValTypeA, mute::tfloat32_t> &&
+                                                     mute::is_same_v<typename TiledMmaQK::ValTypeB, mute::tfloat32_t> &&
+                                                     mute::is_same_v<typename TiledMmaPV::ValTypeA, mute::tfloat32_t> &&
+                                                     mute::is_same_v<typename TiledMmaPV::ValTypeB, mute::tfloat32_t> &&
+                                                     mute::is_same_v<typename TiledMmaQK::ValTypeC, float> &&
+                                                     mute::is_same_v<typename TiledMmaPV::ValTypeC, float>));
+  static_assert(!HasQv || (mute::is_same_v<typename TiledMmaQv::ValTypeA, ElementAMma> &&
+                           mute::is_same_v<typename TiledMmaQv::ValTypeB, ElementBMma>));
   static_assert(!HasQv || mute::is_same_v<typename TiledMmaQK::AtomLayoutC_TV, typename TiledMmaQv::AtomLayoutC_TV>,
                 "QK and QV accumulator thread-value mappings must match");
   static_assert(!HasQv || mute::is_same_v<typename TiledMmaQK::ThrLayoutVMNK, typename TiledMmaQv::ThrLayoutVMNK>,
@@ -298,27 +330,27 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
   // TODO: refine ss_smem_selector
   using SmemAtomLayoutQ =
       decltype(mutlass::gemm::collective::detail::
-                   ss_smem_selector_A<TCE::Major::K, Element, typename TiledMmaQK::Atom::MMA_Op, TileShapeQKD>());
+                   ss_smem_selector_A<TCE::Major::K, ElementAMma, typename TiledMmaQK::Atom::MMA_Op, TileShapeQKD>());
   using SmemAtomLayoutK =
       decltype(mutlass::gemm::collective::detail::
-                   ss_smem_selector_B<TCE::Major::K, Element, typename TiledMmaQK::Atom::MMA_Op, TileShapeQKD>());
+                   ss_smem_selector_B<TCE::Major::K, ElementBMma, typename TiledMmaQK::Atom::MMA_Op, TileShapeQKD>());
 
   using SmemAtomLayoutQv =
       decltype(mutlass::gemm::collective::detail::
-                   ss_smem_selector_A<TCE::Major::K, Element, typename TiledMmaQv::Atom::MMA_Op, TileShapeQvD>());
+                   ss_smem_selector_A<TCE::Major::K, ElementAMma, typename TiledMmaQv::Atom::MMA_Op, TileShapeQvD>());
   // K-major for dot(Qv, V)
   using SmemAtomLayoutVMmaQV =
       decltype(mutlass::gemm::collective::detail::
-                   ss_smem_selector_B<TCE::Major::K, Element, typename TiledMmaQv::Atom::MMA_Op, TileShapeQvD>());
+                   ss_smem_selector_B<TCE::Major::K, ElementBMma, typename TiledMmaQv::Atom::MMA_Op, TileShapeQvD>());
 
   using SmemAtomLayoutP =
       decltype(mutlass::gemm::collective::detail::
-                   ss_smem_selector_A<TCE::Major::K, Element, typename TiledMmaPV::Atom::MMA_Op, TileShapePDV>());
+                   ss_smem_selector_A<TCE::Major::K, ElementAMma, typename TiledMmaPV::Atom::MMA_Op, TileShapePDV>());
 
   // MN-major for dot(P, V)
   using SmemAtomLayoutVMmaPV =
       decltype(mutlass::gemm::collective::detail::
-                   ss_smem_selector_B<TCE::Major::MN, Element, typename TiledMmaPV::Atom::MMA_Op, TileShapePDV>());
+                   ss_smem_selector_B<TCE::Major::MN, ElementBMma, typename TiledMmaPV::Atom::MMA_Op, TileShapePDV>());
 
   using SmemLayoutQ        = decltype(tile_to_shape(SmemAtomLayoutQ{}, select<0, 2>(TileShapeQKD{})));
   using SmemLayoutQPack_   = decltype(composition(SmemLayoutQ{}, make_tile(LayoutMPack{}, Underscore{})));
@@ -367,21 +399,9 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
           make_shape(size<1>(SmemLayoutVMmaPV{}), size<0>(SmemLayoutVMmaPV{}), size<2>(SmemLayoutVMmaPV{})),
           Step<_2, _1, _3>{})));
 
-  // Dealing with LSU load V
-  using SmemAtomLayoutVLsu = std::conditional_t<
-      !IsFP8,
-      decltype(mute::MP31::SQMMA::Layout_SL256_SS256_SG32_Atom<get<2>(typename TiledMmaPV::AtomShape_MNK{}),
-                                                               get<1>(typename TiledMmaPV::AtomShape_MNK{}),
-                                                               Element,
-                                                               TCE::Major::K>{}),
-      decltype(mute::MP31::SQMMA::Layout_SL256_SS256_SG16_Atom<get<2>(typename TiledMmaPV::AtomShape_MNK{}),
-                                                               get<1>(typename TiledMmaPV::AtomShape_MNK{}),
-                                                               Element,
-                                                               TCE::Major::K>{})>;
-
-  // Match the stride but without PermuteLoad
-  using SmemLayoutVLsu = decltype(tile_to_shape(
-      SmemAtomLayoutVLsu{}, make_shape(shape<2>(TileShapePDV{}), shape<1>(TileShapePDV{}), Int<StagesV>{})));
+  // LSU writes V in (sequence, head_dim) order using the PV operand's swizzle.
+  // In particular, TF32 needs SG64, while FP16/BF16 use SG32 and FP8 uses SG16.
+  using SmemLayoutVLsu = SmemLayoutVStore;
   static_assert(HasQv || !IsHeadDimTiled || cosize_v<SmemLayoutK> == cosize_v<SmemLayoutVLsu>,
                 "Shared K/V LSU pipeline requires equal per-stage storage");
 
@@ -400,19 +420,25 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
 
   static constexpr int KLoadVectorBits = IsFP8 && TileN == 64 ? 64 : 128;
   static constexpr int MmaPvAtomM      = get<0>(typename TiledMmaPV::AtomShape_MNK{});
-  using TmeLoadKeyBuilder =
-      Mp31FmhaTmeLoadKeyBuilder<Element, SmemLayoutK, StrideQKV, TmeKInnerHint, TmeKOuterHint, KLoadVectorBits>;
+  using TmeLoadKeyBuilder              = Mp31FmhaTmeLoadKeyBuilder<Element,
+                                                                   SmemLayoutK,
+                                                                   StrideQKV,
+                                                                   TmeKInnerHint,
+                                                                   TmeKOuterHint,
+                                                                   KLoadVectorBits,
+                                                                   ElementBMma>;
 
   // Only used for dot(Qv, V)
   using TmeLoadVLayout  = std::conditional_t<HasQv, SmemLayoutVMmaQV, /* We don't need it actually */ SmemLayoutK>;
-  using TmeLoadVBuilder = Mp31FmhaTmeLoadKeyBuilder<Element, TmeLoadVLayout, StrideQKV, TmeVInnerHint, TmeVOuterHint>;
+  using TmeLoadVBuilder = Mp31FmhaTmeLoadKeyBuilder<Element,
+                                                    TmeLoadVLayout,
+                                                    StrideQKV,
+                                                    TmeVInnerHint,
+                                                    TmeVOuterHint,
+                                                    KLoadVectorBits,
+                                                    ElementBMma>;
 
   static constexpr int FragmentSize = TmeLoadKeyBuilder::Fragment;
-#if defined(MATE_FMHA_USE_SCALAR_FP16_CVT)
-  static constexpr int CvtFragmentSize = mute::is_same_v<Element, mutlass::half_t> ? 1 : FragmentSize;
-#else
-  static constexpr int CvtFragmentSize = FragmentSize;
-#endif
 
   using FragmentTypeR2S = typename TmeLoadKeyBuilder::FragmentType;
   using PermuteTileR2S  = Tile<Underscore, typename TmeLoadKeyBuilder::PermuteTileN, Underscore>;
@@ -429,14 +455,14 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
 
   using TileShapeQ  = std::conditional_t<!IsPackGQA, Shape<Int<TileM>, Int<TileHeadDimQK>>, PackGQATileShape>;
   using TileShapeQv = std::conditional_t<!IsPackGQA, Shape<Int<TileM>, Int<TileHeadDimVO>>, PackGQvTileShape>;
-  using TME_Q       = decltype(make_tme_copy<TmeQInnerHint, TmeQOuterHint>(
+  using TME_Q       = decltype(make_tme_copy<TmeQInnerHint, TmeQOuterHint, ElementAMma>(
       MP31_TME_LOAD{},
       make_tensor(make_gmem_ptr(static_cast<Element const*>(nullptr)),
                   repeat_like(StrideQPacked{}, int32_t(0)),
                   StrideQPacked{}),
       SmemLayoutTMELoadQ{},
       TileShapeQ{}));
-  using TME_Qv      = decltype(make_tme_copy<TmeQvInnerHint, TmeQvOuterHint>(
+  using TME_Qv      = decltype(make_tme_copy<TmeQvInnerHint, TmeQvOuterHint, ElementAMma>(
       MP31_TME_LOAD{},
       make_tensor(make_gmem_ptr(static_cast<Element const*>(nullptr)),
                   repeat_like(StrideQPacked{}, int32_t(0)),
@@ -444,17 +470,24 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
       SmemLayoutTMELoadQv{},
       TileShapeQv{}));
   using TME_K       = typename TmeLoadKeyBuilder::TME_K;
-  // V TME TiledCopy for MmaPV
-  using TME_V_ = decltype(make_tme_copy<TmeVInnerHint, TmeVOuterHint>(
+  // The pinned MUTLASS API takes the internal type only with an explicit tile.
+  using TmeVTileShapePV = decltype(select<1, 2>(TileShapePDV{}));
+  using TME_V_          = decltype(make_tme_copy<TmeVInnerHint, TmeVOuterHint, ElementBMma>(
+      MP31_TME_LOAD{},
+      make_tensor(make_gmem_ptr(static_cast<Element const*>(nullptr)),
+                  repeat_like(StrideQKV{}, int32_t(0)),
+                  select<1, 0, 2, 3>(StrideQKV{})),
+      take<0, 2>(SmemLayoutVMmaPV{}),
+      TmeVTileShapePV{}));
+  // If HasQv, using TmeBuilder to get a permuted tme load, otherwise using trivial version
+  using TME_V = std::conditional_t<HasQv, typename TmeLoadVBuilder::TME_K, TME_V_>;
+  // Append V_new is stored back to the KV cache, so keep it in the store-friendly layout even in Qv mode.
+  using TME_VNew = decltype(make_tme_copy<TmeVInnerHint, TmeVOuterHint>(
       MP31_TME_LOAD{},
       make_tensor(make_gmem_ptr(static_cast<Element const*>(nullptr)),
                   repeat_like(StrideQKV{}, int32_t(0)),
                   select<1, 0, 2, 3>(StrideQKV{})),
       take<0, 2>(SmemLayoutVMmaPV{})));
-  // If HasQv, using TmeBuilder to get a permuted tme load, otherwise using trivial version
-  using TME_V = std::conditional_t<HasQv, typename TmeLoadVBuilder::TME_K, TME_V_>;
-  // Append V_new is stored back to the KV cache, so keep it in the store-friendly layout even in Qv mode.
-  using TME_VNew = TME_V_;
   using TME_KNew = decltype(make_tme_copy<TmeKNewInnerHint, TmeKNewOuterHint>(
       MP31_TME_LOAD{},
       make_tensor(
@@ -463,7 +496,7 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
 
   using PermuteTileForQK  = Tile<Underscore, typename TmeLoadKeyBuilder::MmaPermuteTile, Underscore>;
   using PermuteTiledMmaQK = decltype(convert_to_permuted_mma(TiledMmaQK{}, PermuteTileForQK{}));
-  using R2SCopyAtom       = Copy_Atom<UniversalCopy<FragmentTypeR2S>, Element>;
+  using R2SCopyAtom       = Copy_Atom<UniversalCopy<FragmentTypeR2S>, ElementAMma>;
   using R2STiledCopy      = decltype(make_tiled_copy_C(R2SCopyAtom{}, PermuteTiledMmaQK{}));
 
   // LSU Load Key (Always permuted load)
@@ -549,7 +582,7 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
 
   using KStorage = mute::array_aligned<Element, cosize_v<SmemLayoutK>>;
   using VStorage = mute::array_aligned<Element, cosize_v<SmemLayoutV>>;
-  using PStorage = mute::array_aligned<Element, cosize_v<SmemLayoutP>>;
+  using PStorage = mute::array_aligned<ElementAMma, cosize_v<SmemLayoutP>>;
 
   struct SharedStorageHeadDimTiled {
     union {
@@ -633,6 +666,8 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
     Element* const       ptr_V;
     int32_t const        headdim_V;
     StrideQKV const      stride_V;
+    int32_t const        total_k;
+    int32_t const        seqlen_k_static;
 
     // AppendKV
     Element const* const ptr_K_new;
@@ -714,6 +749,8 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
     PermutedShapeV const permuted_shape_V;
     int32_t const        headdim_V;
     StrideQKV const      stride_V;
+    int32_t const        total_k;
+    int32_t const        seqlen_k_static;
 
     // AppendKV
     Element const* const ptr_K_new;
@@ -841,12 +878,12 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
                                                get<3>(args.stride_Qv));
     auto const stride_Qv_packed  = mute::conditional_return<!IsPackGQA>(args.stride_Qv, stride_Qv_packed_);
 
-    Tensor mQ = make_tensor(make_gmem_ptr(args.ptr_Q), shape_Q_packed, stride_Q_packed);
-    TME_Q  tme_load_Q =
-        make_tme_copy<TmeQInnerHint, TmeQOuterHint>(MP31_TME_LOAD{}, mQ, SmemLayoutTMELoadQ{}, TileShapeQ{});
-    Tensor mQv = make_tensor(make_gmem_ptr(args.ptr_Qv), shape_Qv_packed, stride_Qv_packed);
-    TME_Qv tme_load_Qv =
-        make_tme_copy<TmeQvInnerHint, TmeQvOuterHint>(MP31_TME_LOAD{}, mQv, SmemLayoutTMELoadQv{}, TileShapeQv{});
+    Tensor mQ         = make_tensor(make_gmem_ptr(args.ptr_Q), shape_Q_packed, stride_Q_packed);
+    TME_Q  tme_load_Q = make_tme_copy<TmeQInnerHint, TmeQOuterHint, ElementAMma>(
+        MP31_TME_LOAD{}, mQ, SmemLayoutTMELoadQ{}, TileShapeQ{});
+    Tensor mQv         = make_tensor(make_gmem_ptr(args.ptr_Qv), shape_Qv_packed, stride_Qv_packed);
+    TME_Qv tme_load_Qv = make_tme_copy<TmeQvInnerHint, TmeQvOuterHint, ElementAMma>(
+        MP31_TME_LOAD{}, mQv, SmemLayoutTMELoadQv{}, TileShapeQv{});
 
     uint64_t const cosize_q = get<0>(args.shape_Q) == 0 ? 0 : cosize_64(make_layout(shape_Q_packed, stride_Q_packed));
     auto           desc_Q   = make_robust_desc(args.ptr_Q, cosize_q);
@@ -878,7 +915,8 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
       if constexpr (HasQv) {
         return TmeLoadVBuilder::make_tme_copy(mV);
       } else {
-        return make_tme_copy<TmeVInnerHint, TmeVOuterHint>(MP31_TME_LOAD{}, mV, take<0, 2>(SmemLayoutVMmaPV{}));
+        return make_tme_copy<TmeVInnerHint, TmeVOuterHint, ElementBMma>(
+            MP31_TME_LOAD{}, mV, take<0, 2>(SmemLayoutVMmaPV{}), TmeVTileShapePV{});
       }
     }();
 
@@ -903,8 +941,8 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
 
     Tensor mV_store =
         make_tensor(make_gmem_ptr(args.ptr_V), select<1, 0, 2, 3>(shape_V_gmem), select<1, 0, 2, 3>(args.stride_V));
-    TME_V_ tme_load_V_pv =
-        make_tme_copy<TmeVInnerHint, TmeVOuterHint>(MP31_TME_LOAD{}, mV_store, take<0, 2>(SmemLayoutVMmaPV{}));
+    TME_V_ tme_load_V_pv = make_tme_copy<TmeVInnerHint, TmeVOuterHint, ElementBMma>(
+        MP31_TME_LOAD{}, mV_store, take<0, 2>(SmemLayoutVMmaPV{}), TmeVTileShapePV{});
     Tensor mVnew = make_tensor(
         make_gmem_ptr(args.ptr_V_new),
         make_shape(args.headdim_V, get<0>(args.shape_K_new), get<2>(args.shape_K_new), get<3>(args.shape_K_new)),
@@ -932,7 +970,7 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
     attention_chunk_divmod.divisor = args.attention_chunk;
 
     RobustDescriptor desc_page_table =
-        make_robust_desc(args.ptr_pagetable, cosize_64(make_layout(args.shape_pagetable)));
+        make_robust_desc(args.ptr_pagetable, cosize_64(make_layout(args.shape_pagetable, args.stride_pagetable)));
 
     // SHOW(shape_Q_packed);
     // SHOW(stride_Q_packed);
@@ -969,6 +1007,8 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
         .permuted_shape_V = permuted_shape_V,
         .headdim_V        = args.headdim_V,
         .stride_V         = args.stride_V,
+        .total_k          = args.total_k,
+        .seqlen_k_static  = args.seqlen_k_static,
 
         // AppendKV
         .ptr_K_new    = args.ptr_K_new,
@@ -1609,25 +1649,30 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
       return mute::make_tuple(false, mute::make_tuple(acc_pv, lse, lse));
     }
 
-    Tensor sQ = make_tensor(make_smem_ptr(shared_storage.smem_q.data()), SmemLayoutQFull{});
-    Tensor sK = make_tensor(make_smem_ptr(shared_storage.smem_k.data()), SmemLayoutK{});
+    Tensor sQ =
+        make_tensor(make_smem_ptr(reinterpret_cast<ElementAMma*>(shared_storage.smem_q.data())), SmemLayoutQFull{});
+    Tensor sK = make_tensor(make_smem_ptr(reinterpret_cast<ElementBMma*>(shared_storage.smem_k.data())), SmemLayoutK{});
     Tensor sP = make_tensor(make_smem_ptr(shared_storage.smem_p.data()), SmemLayoutP{});
     Tensor sV = [&]() {
       if constexpr (InKernelTranspose) {
-        return make_tensor(make_smem_ptr(shared_storage.smem_vt.data()), SmemLayoutVMmaPV{});
+        return make_tensor(make_smem_ptr(reinterpret_cast<ElementBMma*>(shared_storage.smem_vt.data())),
+                           SmemLayoutVMmaPV{});
       } else {
-        return make_tensor(make_smem_ptr(shared_storage.smem_v.data()), SmemLayoutVMmaPV{});
+        return make_tensor(make_smem_ptr(reinterpret_cast<ElementBMma*>(shared_storage.smem_v.data())),
+                           SmemLayoutVMmaPV{});
       }
     }();
 
     Tensor sQv = [&]() {
       if constexpr (HasQv) {
-        return make_tensor(make_smem_ptr(shared_storage.smem_qv.data()), SmemLayoutQvFull{});
+        return make_tensor(make_smem_ptr(reinterpret_cast<ElementAMma*>(shared_storage.smem_qv.data())),
+                           SmemLayoutQvFull{});
       } else {
-        return make_tensor(make_smem_ptr(shared_storage.smem_q.data()), SmemLayoutQv{});
+        return make_tensor(make_smem_ptr(reinterpret_cast<ElementAMma*>(shared_storage.smem_q.data())), SmemLayoutQv{});
       }
     }();
-    Tensor sVMmaQV = make_tensor(make_smem_ptr(shared_storage.smem_v.data()), SmemLayoutVMmaQV{});
+    Tensor sVMmaQV =
+        make_tensor(make_smem_ptr(reinterpret_cast<ElementBMma*>(shared_storage.smem_v.data())), SmemLayoutVMmaQV{});
 
     ThrMMA thr_mma_qk = tiled_mma_qk.get_thread_slice(thread_idx);
     ThrMMA thr_mma_pv = tiled_mma_pv.get_thread_slice(thread_idx);
@@ -1680,6 +1725,53 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
     };
 
     auto release_pv = [&](auto state) { pipeline_vt.consumer_release(state); };
+
+    auto clear_v_tail = [&](auto const& state, int const valid_rows) {
+      // SmemLayoutVMmaPV is (head dim, keys, stages): the key index is the second mode.
+      // The head-dim mode is contiguous and 16B aligned, so clear a 16B chunk per store.
+      Tensor               sV_tile         = sV(_, _, state.index());
+      constexpr int        Dims            = decltype(size<0>(sV_tile))::value;
+      constexpr int        Keys            = decltype(size<1>(sV_tile))::value;
+      static constexpr int Vec             = 16 / (sizeof_bits<Element>::value / 8);
+      constexpr int        Vecs            = Dims / Vec;
+      constexpr int        Chunks          = Keys * Vecs;
+      constexpr int        ChunksPerThread = (Chunks + NumMmaThreads - 1) / NumMmaThreads;
+      uint4 const          zero            = uint4{0, 0, 0, 0};
+      MUTE_UNROLL
+      for (int i = 0; i < ChunksPerThread; ++i) {
+        int const chunk = thread_idx + i * NumMmaThreads;
+        if (chunk < Chunks) {
+          int const key = chunk / Vecs;
+          int const vec = chunk - key * Vecs;
+          if (key >= valid_rows) {
+            *reinterpret_cast<uint4*>(&sV_tile(vec * Vec, key)) = zero;
+          }
+        }
+      }
+    };
+
+    // Only the first tile in the reverse traversal can contain rows past seqlen_k.
+    int v_tail_valid_rows = TileN;
+    if constexpr (ClearVarlenVTail) {
+      if constexpr (HasCuseqlensK && !UseLSULoadV) {
+        // TME already zero-fills the rows beyond the packed descriptor.
+        if (seqlen_info.offset_k + seqlen_info.seqlen_k < params.total_k) {
+          v_tail_valid_rows = static_cast<int>(seqlen_info.seqlen_k) - (n_block_max - 1) * TileN;
+        }
+      } else {
+        v_tail_valid_rows = static_cast<int>(seqlen_info.seqlen_k) - (n_block_max - 1) * TileN;
+      }
+    }
+    mate::Mp31AsyncBarrier v_tail_clear_barrier(reinterpret_cast<uint64_t>(&barrier_storage->VTailClear));
+    auto                   clear_loaded_v_tail = [&](auto const& state) {
+      if constexpr (ClearVarlenVTail) {
+        if (v_tail_valid_rows < TileN) {
+          clear_v_tail(state, v_tail_valid_rows);
+          __syncwarp();
+          v_tail_clear_barrier.sync();
+        }
+      }
+    };
 
     R2STiledCopy tiled_copy_r2s;
     ThrCopy      thr_copy_r2s = tiled_copy_r2s.get_thread_slice(thread_idx);
@@ -1750,9 +1842,7 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
 
     auto gemm_qv = [&](auto& acc_score, auto state, auto pv_iter) {
       wait_v(state);
-      if constexpr (IsFP8 && HasQv && IsHeadDimTiled) {
-        mute::gemm(tiled_mma_qv, tSrQv(_, _, _, pv_iter), tSrV(_, _, _, state.index()), acc_score);
-      } else if constexpr (IsFP8) {
+      if constexpr (IsFP8 && !IsHeadDimTiled && !QvBeforeQk) {
         Tensor acc_qv = make_fragment_like(acc_score);
         clear(acc_qv);
         mute::gemm(tiled_mma_qv, tSrQv(_, _, _, pv_iter), tSrV(_, _, _, state.index()), acc_qv);
@@ -1772,6 +1862,26 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
     auto gemm_qk = [&](auto& acc_qk, auto state, auto qk_iter) {
       if constexpr (!OnlyQv) {
         mute::gemm(tiled_mma_qk, tSrQ(_, _, _, qk_iter), tSrK(_, _, _, state.index()), acc_qk);
+      }
+    };
+
+    auto gemm_qk_qv = [&](auto& acc_score, auto k_state, auto k_iter, auto v_state) {
+      if constexpr (QvBeforeQk && IsFP8) {
+        // FP8 descales apply to the two dot products independently.
+        Tensor acc_qv = make_fragment_like(acc_score);
+        clear(acc_qv);
+        gemm_qv(acc_qv, v_state, _0{});
+        gemm_qk(acc_score, k_state, k_iter);
+        MUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < size(acc_score); ++i) {
+          acc_score(i) = acc_score(i) * qk_descale + acc_qv(i) * qv_descale;
+        }
+      } else if constexpr (QvBeforeQk) {
+        gemm_qv(acc_score, v_state, _0{});
+        gemm_qk(acc_score, k_state, k_iter);
+      } else {
+        gemm_qk(acc_score, k_state, k_iter);
+        gemm_qv(acc_score, v_state, _0{});
       }
     };
 
@@ -1811,16 +1921,16 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
       for_each(qk_iter_seq, [&](auto qk_iter) {
         auto state = take_next_state(smem_pipe_read_k, reserve_k_before_release);
         wait_k(state);
-        gemm_qk(acc_qk, state, qk_iter);
         if constexpr (InKernelTranspose) {
           auto qv_v_state = take_next_state(smem_pipe_read_v, reserve_v_before_release);
-          gemm_qv(acc_qk, qv_v_state, _0{});
+          gemm_qk_qv(acc_qk, state, qk_iter, qv_v_state);
           mate::warpsquad_commit_batch();
           mate::warpsquad_wait<0>();
           pipeline_k.consumer_release(state);
           pipeline_v.consumer_release(qv_v_state);
           advance_cursor_after_release(smem_pipe_read_v, reserve_v_before_release);
         } else {
+          gemm_qk(acc_qk, state, qk_iter);
           if constexpr (!OnlyQv) {
             mate::warpsquad_commit_batch();
             mate::warpsquad_wait<0>();
@@ -1836,10 +1946,13 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
       return retained_kp_state;
     };
 
-    auto gemm_pv_chunks = [&]() {
+    auto gemm_pv_chunks = [&](auto clear_first) {
       for_each(pv_iter_seq, [&](auto pv_iter) {
         auto state = take_next_state(smem_pipe_read_vt, reserve_v_before_release);
         wait_pv(state);
+        if constexpr (decltype(clear_first)::value) {
+          clear_loaded_v_tail(state);
+        }
         gemm_pv(state, pv_iter);
         mate::warpsquad_commit_batch();
         mate::warpsquad_wait<0>();
@@ -1945,6 +2058,20 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
 
       gemm_qk_chunks(acc_qk);
 
+      if constexpr (ClearVarlenVTail) {
+        if (v_tail_valid_rows < TileN) {
+          // Producer can acquire K[next] before issuing V[first]. Release K[first]
+          // through QK before waiting on V, especially with a single K stage.
+          auto v_tail_state = smem_pipe_read_vt;
+          MUTLASS_PRAGMA_UNROLL
+          for (int pv_iter = 0; pv_iter < PVIterations; ++pv_iter) {
+            wait_pv(v_tail_state);
+            clear_loaded_v_tail(v_tail_state);
+            ++v_tail_state;
+          }
+        }
+      }
+
       apply_softcap(acc_qk);
 
       // Mask Mode
@@ -1953,8 +2080,8 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
       // Softmax
       Tensor correction_scales = softmax.template online_softmax<true, true>(acc_qk, tiled_mma_qk);
 
-      Tensor accum_cvt = make_fragment_like<Element>(acc_qk);
-      convert_type<CvtFragmentSize>(acc_qk, accum_cvt);
+      Tensor accum_cvt = make_fragment_like<ElementAMma>(acc_qk);
+      convert_type<FragmentSize>(acc_qk, accum_cvt);
 
       if constexpr (!IsMmaPvRS) {
         write_P_to_smem(accum_cvt);
@@ -1994,11 +2121,12 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
           pipeline_k.consumer_release(current_state);
         });
 
-        gemm_qk(acc_qk, state, back(qk_iter_seq));
         PipelineVState qv_v_state;
         if constexpr (InKernelTranspose) {
           qv_v_state = take_next_state(smem_pipe_read_v, reserve_v_before_release);
-          gemm_qv(acc_qk, qv_v_state, _0{});
+          gemm_qk_qv(acc_qk, state, back(qk_iter_seq), qv_v_state);
+        } else {
+          gemm_qk(acc_qk, state, back(qk_iter_seq));
         }
         mate::warpsquad_commit_batch();
 
@@ -2053,8 +2181,8 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
         release_pv(final_pv_state);
         advance_cursor_after_release(smem_pipe_read_vt, reserve_v_before_release);
 
-        Tensor accum_cvt = make_fragment_like<Element>(acc_qk);
-        convert_type<CvtFragmentSize>(acc_qk, accum_cvt);
+        Tensor accum_cvt = make_fragment_like<ElementAMma>(acc_qk);
+        convert_type<FragmentSize>(acc_qk, accum_cvt);
 
         if constexpr (!IsMmaPvRS) {
           write_P_to_smem(accum_cvt);
@@ -2107,7 +2235,7 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
       ++smem_pipe_read_q;
 
       // Last PV MMA
-      gemm_pv_chunks();
+      gemm_pv_chunks(mute::false_type{});
     } else {
       auto fwd_step = [&](int const n_block, auto mask_fn, auto is_first_iter_type, auto check_inf_type) {
         static constexpr bool IsFirstIter = decltype(is_first_iter_type)::value;
@@ -2146,8 +2274,8 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
         // Softmax
         Tensor correction_scales = softmax.template online_softmax<IsFirstIter, CheckInf>(acc_qk, tiled_mma_qk);
 
-        Tensor accum_cvt = make_fragment_like<Element>(acc_qk);
-        convert_type<CvtFragmentSize>(acc_qk, accum_cvt);
+        Tensor accum_cvt = make_fragment_like<ElementAMma>(acc_qk);
+        convert_type<FragmentSize>(acc_qk, accum_cvt);
         if constexpr (!IsMmaPvRS) {
           write_P_to_smem(accum_cvt);
         }
@@ -2158,7 +2286,7 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
           arrive_on_P_write_barrier();
         }
 
-        gemm_pv_chunks();
+        gemm_pv_chunks(is_first_iter_type);
         if constexpr (ReuseKPStorage) {
           pipeline_k.consumer_release(retained_kp_state);
         }
@@ -2209,6 +2337,12 @@ struct Mp31FmhaFwdTmeWarpSpecialized {
     if constexpr (HasQv) {
       pipeline_qv.consumer_release(smem_pipe_read_qv);
       ++smem_pipe_read_qv;
+    }
+    if constexpr (ClearVarlenVTail && PVIterations % 2 != 0) {
+      if (v_tail_valid_rows < TileN) {
+        // Finish the pair before the next mma() recreates the barrier at slot zero.
+        v_tail_clear_barrier.sync();
+      }
     }
     ++work_idx;
 

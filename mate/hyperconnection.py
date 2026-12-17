@@ -15,6 +15,7 @@ from typing import Optional, Tuple
 import torch
 
 from mate.api_logging import mate_api
+from mate.hyperconnection_kernels.tilelang import mega_mhc as mega_mhc_tilelang
 from mate.hyperconnection_kernels.tilelang import mhc_pre as mhc_pre_tilelang
 
 MHC_PRENORM_BACKEND_DEEPGEMM = "deepgemm"
@@ -23,6 +24,7 @@ MHC_BIG_FUSE_BACKEND_TILELANG = "tilelang"
 __all__ = [
     "MHC_BIG_FUSE_BACKEND_TILELANG",
     "MHC_PRENORM_BACKEND_DEEPGEMM",
+    "mega_mhc",
     "mhc_pre",
     "mhc_pre_big_fuse",
     "mhc_prenorm_gemm_sqrsum",
@@ -404,4 +406,127 @@ def mhc_pre(
         post_mix.reshape(*outer_shape, mhc_mult, 1),
         comb_mix.reshape(*outer_shape, mhc_mult, mhc_mult),
         layer_input.reshape(*outer_shape, hidden_size),
+    )
+
+
+@mate_api
+def mega_mhc(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    shifted_prev_mix: Optional[torch.Tensor],
+    post_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    fn: torch.Tensor,
+    mix_scales: torch.Tensor,
+    mix_bases: torch.Tensor,
+    hc_mult: int,
+    hc_norm_eps: float,
+    hc_pre_eps: float,
+    hc_post_scale: float,
+    sinkhorn_eps: float,
+    num_sinkhorn_iters: int,
+    rmsnorm_weight: torch.Tensor,
+    rmsnorm_eps: float,
+    rmsnorm_scale: float,
+    new_residual: torch.Tensor,
+    new_prev_mix: Optional[torch.Tensor],
+    new_post_mix: torch.Tensor,
+    new_comb_res_mix: torch.Tensor,
+    y_bf16: torch.Tensor,
+    y_fp8: Optional[torch.Tensor] = None,
+    y_gemm_sf: Optional[torch.Tensor] = None,
+) -> None:
+    """Execute the fused MP31 MHC boundary into caller-owned buffers.
+
+    Runs the two-stage MP31 TileLang pipeline (K1 post/projection and K2
+    mix/combine/RMSNorm) with optional fused FP8 E4M3 + UE8M0 G32 scale output.
+
+    Parameters
+    ----------
+    x:
+        Contiguous BF16 ``[M, H]`` layer output; ``H`` is 3072, 4096, or 5120.
+    residual:
+        Contiguous BF16 ``[M, 4, H]`` old residual routes.
+    shifted_prev_mix:
+        FP32 ``[M, 4, 1]`` old pre coefficients, or ``None``.
+    post_mix:
+        FP32 ``[M, 4, 1]`` old post coefficients.
+    comb_res_mix:
+        FP32 ``[M, 4, 4]`` incoming-route-major combination matrix.
+    fn:
+        Contiguous 16-byte-aligned FP32 ``[24, 4 * H]`` projection weights.
+    mix_scales:
+        FP32 ``[3]`` pre, post and combination scales.
+    mix_bases:
+        FP32 ``[24]`` projection biases.
+    hc_mult:
+        Number of residual routes; must be 4.
+    hc_norm_eps:
+        Epsilon for the projection's RMS normalization.
+    hc_pre_eps:
+        Offset added to sigmoid pre coefficients.
+    hc_post_scale:
+        Multiplier for sigmoid post coefficients.
+    sinkhorn_eps:
+        Epsilon for Sinkhorn normalization.
+    num_sinkhorn_iters:
+        Positive Sinkhorn iteration count.
+    rmsnorm_weight:
+        Contiguous BF16 ``[H]`` final RMSNorm weight.
+    rmsnorm_eps:
+        Epsilon for the final RMSNorm.
+    rmsnorm_scale:
+        Multiplier for the final RMSNorm.
+    new_residual:
+        Contiguous BF16 ``[M, 4, H]`` output, disjoint from every input.
+    new_prev_mix:
+        FP32 ``[M, 4, 1]`` output, required exactly in shifted mode. May be the
+        same view as ``shifted_prev_mix``.
+    new_post_mix:
+        FP32 ``[M, 4, 1]`` output.
+    new_comb_res_mix:
+        FP32 ``[M, 4, 4]`` output.
+    y_bf16:
+        Contiguous BF16 ``[M, H]`` normalized layer input.
+    y_fp8:
+        Optional contiguous E4M3 ``[M, H]`` output, quantized from the rounded
+        ``y_bf16``; supply together with ``y_gemm_sf``. NaN/Inf encode as
+        ``0x7F``, with scale code 254 for their G32 group.
+    y_gemm_sf:
+        Optional packed UE8M0 G32 int32 ``[M, H / 128]`` output with stride
+        ``(1, ceil_div(M, 4) * 4)``, disjoint from other buffers.
+
+    Returns
+    -------
+    None
+        Outputs are written in place on the input device's current stream. All
+        tensors except the strided ``y_gemm_sf`` must be contiguous on that
+        MP31 MUSA device. Apart from the shifted pre view, outputs must not
+        overlap inputs or each other.
+    """
+    return mega_mhc_tilelang.execute_mega_mhc(
+        x=x,
+        residual=residual,
+        shifted_prev_mix=shifted_prev_mix,
+        post_mix=post_mix,
+        comb_res_mix=comb_res_mix,
+        fn=fn,
+        mix_scales=mix_scales,
+        mix_bases=mix_bases,
+        hc_mult=hc_mult,
+        hc_norm_eps=hc_norm_eps,
+        hc_pre_eps=hc_pre_eps,
+        hc_post_scale=hc_post_scale,
+        sinkhorn_eps=sinkhorn_eps,
+        num_sinkhorn_iters=num_sinkhorn_iters,
+        rmsnorm_weight=rmsnorm_weight,
+        rmsnorm_eps=rmsnorm_eps,
+        rmsnorm_scale=rmsnorm_scale,
+        new_residual=new_residual,
+        new_prev_mix=new_prev_mix,
+        new_post_mix=new_post_mix,
+        new_comb_res_mix=new_comb_res_mix,
+        y_bf16=y_bf16,
+        y_fp8=y_fp8,
+        y_gemm_sf=y_gemm_sf,
     )

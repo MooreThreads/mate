@@ -32,7 +32,9 @@ struct CollectiveEpilogueFwd {
   static constexpr int  HeadRatio          = HeadRatio_;
   static constexpr bool HasMaxLogits       = HasMaxLogits_;
 
-  static_assert(sizeof(Element) <= 2);
+  // FP16/BF16/FP8 outputs pack four values per fragment word; TF32 keeps FP32
+  // storage, which the scalar store path below handles.
+  static_assert(sizeof(Element) <= 4, "FMHA epilogue supports up to 32-bit elements");
 
   static constexpr int FragmentSize = 4;
 

@@ -121,6 +121,8 @@ ENV_VARS = {
     "MATE_EXTRA_MUSAFLAGS": "Extra mcc flags for JIT builds",
     "MATE_EXTRA_LDFLAGS": "Extra linker flags for JIT builds",
     "MATE_MCC": "Override the mcc compiler path used by JIT builds",
+    "MATE_FMHA_FP8_SIMD_CVT_OPT_IN": "Always enable FP8 SIMD CVT in FMHA (0/1, default 0)",
+    "MATE_ENABLE_BATCH_INVARIANT": "Enable batch-invariant execution where supported (0/1, default 0)",
     "MATE_MUBIN_DIR": "Directory for explicit MUBIN artifact downloads",
     "MATE_MUBIN_NO_DOWNLOAD": "Set to disable automatic MUBIN artifact downloads",
     "MATE_MUBIN_VERIFY_DISABLED": "Set to disable MUBIN artifact hash verification",

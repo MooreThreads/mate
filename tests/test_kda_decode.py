@@ -918,7 +918,7 @@ def test_kda_decode_fp32_varlen_large_batch_config():
     assert final_state.dtype == torch.float32
 
 
-@supported_musa_compute_capability([31, 32])
+@supported_musa_compute_capability([31])
 @pytest.mark.parametrize("batch", [1, 2, 4, 8, 16, 17, 32, 64, 65, 512])
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("is_varlen,tokens", [(False, 1), (False, 4), (True, 4)])

@@ -1,0 +1,235 @@
+// Adapted from MooreThreads/DeepSelect, commit 0fc32d1cd957c807d49f308d9ed9fec12bddd9e2.
+// MATE adds stable ties, signed-zero equality, and per-call workspace initialization.
+/*
+MIT License
+
+Copyright (c) 2025 DeepSeek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+#pragma once
+#include <musa_bf16.h>
+namespace indexer_bf16_persist {
+constexpr int kRadix         = 256;
+constexpr int kNanSentinel   = 0x3F3F3F3F;
+constexpr int kPersistOutCap = 2048;
+
+// The SDK's parity-counter protocol, scoped to one row's resident CTAs.
+// A row has no dependencies on other rows; a single atomic arrival flips the
+// high bit after its last part arrives. Workspace is zeroed per invocation.
+__device__ __forceinline__ void persist_grid_barrier(volatile unsigned int* bar, int parts, bool master) {
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __threadfence();
+    const unsigned increment = master ? 0x80000000u - (parts - 1u) : 1u;
+    const unsigned observed  = atomicAdd(const_cast<unsigned int*>(bar), increment);
+    while (((observed ^ *bar) & 0x80000000u) == 0u) {
+    }
+    __threadfence();
+  }
+  __syncthreads();
+}
+
+__host__ __device__ constexpr int persist_barrier_words(int rows) {
+  return ((rows + 7) / 8) * 8;
+}
+
+// The coarse digit concentrates many BF16 scores in a few bins. Replicate
+// those counters on the wider blocks to reduce atomic contention.
+template <int Threads>
+constexpr int kCoarseCopies = Threads == 1024  ? 16
+                              : Threads == 512 ? 8
+                                               : 1;
+
+template <int Threads, int Items, bool Low>
+__device__ __forceinline__ void persist_cached_hist(
+    const uint32_t* keys, int col, int end, int* global, int* bins, unsigned high) {
+  const int     tid    = threadIdx.x;
+  constexpr int Copies = Low ? 1 : kCoarseCopies<Threads>;
+  constexpr int Stride = Copies > 1 ? kRadix + 1 : kRadix;
+  for (int b = tid; b < Copies * Stride; b += Threads) bins[b] = 0;
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    const unsigned key = static_cast<uint16_t>(keys[i / 2] >> (16 * (i & 1)));
+    if (col + i < end && (!Low || (key >> 8) == high))
+      atomicAdd(bins + (tid % Copies) * Stride + (Low ? key & 255u : key >> 8), 1);
+  }
+  __syncthreads();
+  if (tid < 256) {
+    int count = 0;
+#pragma unroll
+    for (int copy = 0; copy < Copies; ++copy) count += bins[copy * Stride + tid];
+    if (count) atomicAdd(global + tid, count);
+  }
+}
+
+template <int Threads>
+__device__ __forceinline__ int persist_scan(const int* hist, int wanted, int* cut, int* remain, int* bins) {
+  // Coalesced global loads first, then one warp finds the cutoff from shared
+  // memory. Loading all eight bins per lane directly from global is slower.
+  const int bin = threadIdx.x;
+  if (bin < 256) bins[(bin % 8) * kWarp + bin / 8] = hist[bin];
+  __syncthreads();
+  short_find_cut<true>(bins, wanted, cut, remain);
+  __syncthreads();
+  return wanted - *remain;
+}
+
+template <int Threads>
+__device__ __forceinline__ int persist_emit_prefix(int counts, int* warp_counts, int& total) {
+  const unsigned lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+  int            inclusive = counts;
+#pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    const int prev = __shfl_up_sync(0xffffffffu, inclusive, d);
+    if (lane >= d) inclusive += prev;
+  }
+  if (lane == 31) warp_counts[warp] = inclusive;
+  __syncthreads();
+  if (warp == 0) {
+    int scan = lane < Threads / 32 ? warp_counts[lane] : 0;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+      const int prev = __shfl_up_sync(0xffffffffu, scan, d);
+      if (lane >= d) scan += prev;
+    }
+    if (lane < Threads / 32) warp_counts[lane] = scan;
+  }
+  __syncthreads();
+  total = warp_counts[Threads / 32 - 1];
+  return inclusive - counts + (warp ? warp_counts[warp - 1] : 0);
+}
+
+template <int kThreads, typename OutIndexT, int Items, bool Values>
+__global__ __launch_bounds__(kThreads, 1) void topk_bf16_persist_kernel(const __mt_bfloat16* __restrict__ input,
+                                                                        OutIndexT* __restrict__ out,
+                                                                        int* __restrict__ scratch,
+                                                                        int* __restrict__ bar,
+                                                                        int     rows,
+                                                                        int     chunk,
+                                                                        int     width,
+                                                                        int     topk,
+                                                                        int64_t out_stride,
+                                                                        float* __restrict__ values) {
+  __shared__ int s_lvl[kCoarseCopies<kThreads> * (kRadix + 1)];
+  __shared__ int s_warp[kThreads >> 5];
+  __shared__ int s_piv, s_rem, s_base_h, s_base_t;
+
+  const int              tid     = static_cast<int>(threadIdx.x);
+  const int              part    = static_cast<int>(blockIdx.x);
+  const int              row_id  = static_cast<int>(blockIdx.y);
+  const int              parts   = static_cast<int>(gridDim.x);
+  const int              start   = part * chunk;
+  const int              end     = (start + chunk < width) ? start + chunk : width;
+  const __mt_bfloat16*   row     = input + static_cast<int64_t>(row_id) * width;
+  OutIndexT*             out_row = out + static_cast<int64_t>(row_id) * out_stride;
+  int*                   hist0   = scratch + static_cast<int64_t>(row_id) * kRadix;
+  int*                   hist1   = scratch + static_cast<int64_t>(rows + row_id) * kRadix;
+  int*                   pos     = scratch + static_cast<int64_t>(rows) * 2 * kRadix + 2 * row_id;
+  int*                   row_nan = scratch + static_cast<int64_t>(rows) * 2 * kRadix + 2 * rows + row_id;
+  volatile unsigned int* barv    = reinterpret_cast<unsigned int*>(bar) + row_id;
+
+  static_assert(Items == 8 || Items == 16 || Items == 32);
+  uint32_t  keys[Items / 2];
+  const int col        = start + tid * Items;
+  bool      thread_nan = false;
+#pragma unroll
+  for (int group = 0; group < Items / 8; ++group) {
+    uint4 vector{};
+    if (col + group * 8 < end) vector = *reinterpret_cast<const uint4*>(row + col + group * 8);
+    keys[4 * group]     = vector.x;
+    keys[4 * group + 1] = vector.y;
+    keys[4 * group + 2] = vector.z;
+    keys[4 * group + 3] = vector.w;
+  }
+#pragma unroll
+  for (int pair = 0; pair < Items / 2; ++pair) {
+    const uint16_t lo = keys[pair], hi = keys[pair] >> 16;
+    thread_nan |=
+        (col + pair * 2 < end && (lo & 0x7fffu) > 0x7f80u) || (col + pair * 2 + 1 < end && (hi & 0x7fffu) > 0x7f80u);
+    keys[pair] = short_bf16_key(lo) | (static_cast<uint32_t>(short_bf16_key(hi)) << 16);
+  }
+  if (thread_nan) atomicExch(row_nan, 1);
+  persist_cached_hist<kThreads, Items, false>(keys, col, end, hist0, s_lvl, 0);
+  persist_grid_barrier(barv, parts, part == 0);
+  int            remain = persist_scan<kThreads>(hist0, topk, &s_piv, &s_rem, s_lvl);
+  const unsigned hi     = static_cast<unsigned>(s_piv);
+
+  persist_cached_hist<kThreads, Items, true>(keys, col, end, hist1, s_lvl, hi);
+  int* part_hist = bar + persist_barrier_words(rows);
+  if (tid < kRadix) part_hist[(row_id * parts + part) * kRadix + tid] = s_lvl[tid];
+  persist_grid_barrier(barv, parts, part == 0);
+  remain                     = persist_scan<kThreads>(hist1, remain, &s_piv, &s_rem, s_lvl);
+  const unsigned thr         = (hi << 8) | static_cast<unsigned>(s_piv);
+  const int      count_above = topk - remain;
+
+  const int nan_total = row_nan[0];
+  if (nan_total) {
+    if (part == 0)
+      for (int i = tid; i < topk; i += kThreads) {
+        out_row[i] = static_cast<OutIndexT>(i == 0 ? kNanSentinel : -1);
+        if constexpr (Values) values[row_id * out_stride + i] = -INFINITY;
+      }
+    return;
+  }
+
+  // Each thread owns consecutive columns. Keep one part in registers so the
+  // packed scan provides both output positions and exact smaller-column ties.
+  unsigned greater = 0, equal = 0;
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    const unsigned key = static_cast<uint16_t>(keys[i / 2] >> (16 * (i & 1)));
+    if (col + i < end) {
+      greater |= static_cast<unsigned>(key > thr) << i;
+      equal |= static_cast<unsigned>(key == thr) << i;
+    }
+  }
+  const int counts = (__popc(greater) << 16) | __popc(equal);
+  int       total;
+  const int prefix = persist_emit_prefix<kThreads>(counts, s_warp, total);
+  if (tid == 0) s_base_h = (total >> 16) ? atomicAdd(pos, total >> 16) : 0;
+  if (tid < 32) {
+    int prior = 0;
+#pragma unroll 4
+    for (int p = tid; p < part; p += 32) prior += part_hist[(row_id * parts + p) * kRadix + (thr & 255u)];
+#pragma unroll
+    for (int d = 16; d; d >>= 1) prior += __shfl_down_sync(0xffffffffu, prior, d);
+    if (tid == 0) s_base_t = prior;
+  }
+  __syncthreads();
+  int greater_pos = s_base_h + (prefix >> 16);
+  int equal_pos   = count_above + s_base_t + (prefix & 65535);
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    if (greater & (1u << i)) {
+      out_row[greater_pos] = static_cast<OutIndexT>(col + i);
+      if constexpr (Values) values[row_id * out_stride + greater_pos] = static_cast<float>(row[col + i]);
+      ++greater_pos;
+    }
+    if (equal & (1u << i)) {
+      if (equal_pos < topk) {
+        out_row[equal_pos] = static_cast<OutIndexT>(col + i);
+        if constexpr (Values) values[row_id * out_stride + equal_pos] = static_cast<float>(row[col + i]);
+      }
+      ++equal_pos;
+    }
+  }
+}
+}  // namespace indexer_bf16_persist

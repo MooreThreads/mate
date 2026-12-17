@@ -73,7 +73,7 @@ struct PagedKVManager {
   static constexpr int MmaAtomN = 8;
   static constexpr int Fragment = ElementsPerLoad;  // Sts vector width
   static constexpr int Repeats  = TileN / (MmaAtomN * Fragment);
-  static_assert(TileN % 64 == 0);
+  static_assert(TileN % (MmaAtomN * Fragment) == 0, "KV tile must contain whole LSU row permutations");
   using PermuteTile =
       decltype(filter(make_ordered_layout(Shape<Int<MmaAtomN>, Int<Fragment>, Int<Repeats>>{}, Step<_2, _1, _3>{})));
 

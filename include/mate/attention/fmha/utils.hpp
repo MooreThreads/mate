@@ -73,6 +73,10 @@ MUTE_DEVICE void convert_type(Tensor<EngineSrc, Layout> const& src, Tensor<Engin
   using SrcType = typename EngineSrc::value_type;
   using DstType = typename EngineDst::value_type;
 
+#if defined(MATE_FMHA_USE_SCALAR_CVT)
+  // Older MCC can assign overlapping registers to vector conversion operands.
+  static constexpr int FragmentSize = 1;
+#else
   static constexpr int FragmentSize = [&] {
     if constexpr (FragmentSize_ > 0) {
       return FragmentSize_;
@@ -80,6 +84,7 @@ MUTE_DEVICE void convert_type(Tensor<EngineSrc, Layout> const& src, Tensor<Engin
       return sizeof(SrcType) > sizeof(DstType) ? sizeof(SrcType) / sizeof(DstType) : sizeof(DstType) / sizeof(SrcType);
     }
   }();
+#endif
 
   static_assert(MUTE_STATIC_V(size(src)) % FragmentSize == 0, "Fragment size does not vectorize properly");
 

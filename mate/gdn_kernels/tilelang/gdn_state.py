@@ -4,11 +4,12 @@ import torch
 import tilelang
 import tilelang.language as T
 
-from mate.execution_context import skip_kernel_launch_if_dry_run
+from mate.execution_context import is_fake_mode, skip_kernel_launch_if_dry_run
 
 # Opt-in host-side validation. Enabling it reads ``state_indices`` back to the
 # host, so it must not be used inside CUDA graph capture or in production steps.
 _DEBUG_STATE_VALIDATION = os.environ.get("MATE_GDN_DEBUG_STATE_VALIDATION") == "1"
+_SUPPORTED_STATE_DTYPES = (torch.float32, torch.bfloat16)
 
 
 def _view_byte_span(tensor: torch.Tensor) -> tuple[int, int]:
@@ -32,7 +33,7 @@ def check_state_views(initial_state: torch.Tensor, final_state: torch.Tensor) ->
     rejected only when their byte ranges actually intersect, so distinct pools
     carved out of one allocation keep working.
     """
-    if initial_state is final_state:
+    if initial_state is final_state or is_fake_mode():
         return
     if (
         initial_state.data_ptr() == final_state.data_ptr()
@@ -122,11 +123,7 @@ def prepare_prefill_states(
         )
 
     use_initial_state = initial_state is not None
-    if initial_state is None:
-        initial_state = torch.empty(
-            (num_seqs, *state_shape), dtype=torch.float32, device=device
-        )
-    elif state_indices is not None or has_initial_state is not None:
+    if initial_state is not None:
         if initial_state.ndim != 4 or initial_state.shape[1:] != state_shape:
             raise ValueError(
                 f"Expected initial_state shape [rows, {state_shape}], got {initial_state.shape}."
@@ -135,15 +132,20 @@ def prepare_prefill_states(
             raise ValueError(
                 f"Expected {num_seqs} initial states, got {initial_state.shape[0]}."
             )
-        if initial_state.dtype != torch.float32 or initial_state.device != device:
-            raise ValueError(f"initial_state must be float32 on {device}.")
-        if num_seqs and initial_state.shape[0] == 0:
+        if initial_state.dtype not in _SUPPORTED_STATE_DTYPES:
+            raise ValueError(
+                "Expected initial_state dtype torch.float32 or torch.bfloat16, got "
+                f"{initial_state.dtype}."
+            )
+        if initial_state.device != device:
+            raise ValueError(
+                f"Expected initial_state device {device}, got {initial_state.device}."
+            )
+        if state_indices is not None and num_seqs and initial_state.shape[0] == 0:
             raise ValueError("initial_state pool must not be empty.")
 
     final_state_shape = (num_seqs, *state_shape)
-    if output_state is None:
-        final_state = torch.empty(final_state_shape, dtype=torch.float32, device=device)
-    else:
+    if output_state is not None:
         if state_indices is None:
             valid_shape = output_state.shape == final_state_shape
         else:
@@ -159,9 +161,10 @@ def prepare_prefill_states(
             raise ValueError(
                 f"Expected output_state shape {expected}, got {output_state.shape}."
             )
-        if output_state.dtype != torch.float32:
+        if output_state.dtype not in _SUPPORTED_STATE_DTYPES:
             raise ValueError(
-                f"Expected output_state dtype torch.float32, got {output_state.dtype}."
+                "Expected output_state dtype torch.float32 or torch.bfloat16, got "
+                f"{output_state.dtype}."
             )
         if output_state.device != device:
             raise ValueError(
@@ -169,7 +172,23 @@ def prepare_prefill_states(
             )
         if state_indices is not None and num_seqs and output_state.shape[0] == 0:
             raise ValueError("output_state pool must not be empty.")
+        if initial_state is not None and initial_state.dtype != output_state.dtype:
+            raise ValueError(
+                "initial_state and output_state must have the same dtype, got "
+                f"{initial_state.dtype} and {output_state.dtype}."
+            )
         final_state = output_state
+        state_dtype = output_state.dtype
+    else:
+        state_dtype = (
+            initial_state.dtype if initial_state is not None else torch.float32
+        )
+        final_state = torch.empty(final_state_shape, dtype=state_dtype, device=device)
+
+    if initial_state is None:
+        initial_state = torch.empty(
+            (num_seqs, *state_shape), dtype=state_dtype, device=device
+        )
     check_state_views(initial_state, final_state)
     _check_index_bounds(state_indices, initial_state, final_state)
     return initial_state, final_state, use_initial_state
@@ -177,7 +196,15 @@ def prepare_prefill_states(
 
 @tilelang.jit
 def _prefill_state_copy(
-    H, V, K, index_dtype, mask_dtype, use_indices, use_mask, use_initial_state
+    H,
+    V,
+    K,
+    state_dtype,
+    index_dtype,
+    mask_dtype,
+    use_indices,
+    use_mask,
+    use_initial_state,
 ):
     h0_shape = (T.dynamic("h0_rows"), H, V, K)
     ht_shape = (T.dynamic("ht_rows"), H, V, K)
@@ -190,8 +217,8 @@ def _prefill_state_copy(
 
     @T.prim_func
     def kernel(
-        h0: T.StridedTensor(h0_shape, h0_strides, "float32"),
-        ht: T.StridedTensor(ht_shape, ht_strides, "float32"),
+        h0: T.StridedTensor(h0_shape, h0_strides, state_dtype),
+        ht: T.StridedTensor(ht_shape, ht_strides, state_dtype),
         indices: T.StridedTensor(indices_shape, indices_strides, index_dtype),
         mask: T.StridedTensor(mask_shape, mask_strides, mask_dtype),
         num_seqs: T.int32,
@@ -219,8 +246,8 @@ def _prefill_state_copy(
                     value = T.alloc_var("float32")
                     value = 0.0
                     if read_initial:
-                        value = h0[slot, h, v, k]
-                    ht[slot, h, v, k] = value
+                        value = T.cast(h0[slot, h, v, k], "float32")
+                    ht[slot, h, v, k] = T.cast(value, state_dtype)
 
     return kernel
 
@@ -247,6 +274,7 @@ def pass_through_prefill_states(
     mask = has_initial_state if has_initial_state is not None else cu_seqlens
     kernel = _prefill_state_copy(
         *final_state.shape[1:],
+        state_dtype=final_state.dtype,
         index_dtype=indices.dtype,
         mask_dtype=mask.dtype,
         use_indices=state_indices is not None,

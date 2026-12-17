@@ -285,24 +285,10 @@ def resolve_kda_arch() -> str:
     buffers from -- must come from here, so that a cross build cannot make
     two of them disagree.
     """
-    # ArchTag describes the GPU the kernel will run on, and it must agree with
-    # the mcc --offload-arch flags: an Mp31-tagged source compiled for an mp_32
-    # target selects the MP31 SQMMA, whose instruction bodies are guarded by
-    # MUTE_ARCH_SQMMA_MP31_ENABLED and therefore compiled out under
-    # __MUSA_ARCH__ == 320. The gemm then emits nothing and MTGPU-DEPENDENCY-GRAPH
-    # rejects the resulting empty TCE commit group.
-    #
-    # An explicit MATE_MUSA_ARCH_LIST wins, because that is the only way to
-    # build for a target other than the locally visible device - cross
-    # building, or validating an MP32 build from an MP31 host. It is also the
-    # same variable that drives the --offload-arch flags, so honouring it keeps
-    # the two in step by construction.
+    # An explicit MATE_MUSA_ARCH_LIST keeps ArchTag in sync with --offload-arch.
     if os.environ.get("MATE_MUSA_ARCH_LIST", "").strip():
         arch_list = jit_env.resolve_musa_arch_list()
     else:
-        # Otherwise the visible device decides. Note that an MP32 device also
-        # executes mp31-coded binaries in compatibility mode, so there is no
-        # case for preferring a lower arch tag than the device reports.
         device_arch = _visible_device_arch()
         if device_arch in KDA_ARCH_TAGS:
             return device_arch

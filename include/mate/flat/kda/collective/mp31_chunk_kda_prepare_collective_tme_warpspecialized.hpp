@@ -23,7 +23,6 @@
 #include "mate/flat/collective/flat_collective_mma_tme_sqmma.hpp"
 #include "mate/flat/kda/chunk_kda_components.hpp"
 #include "mate/flat/kda/collective/chunk_kda_mma_policy.hpp"
-#include "mate/flat/kda/kda_arch_traits.hpp"
 #include "mate/flat/kda/kda_permutes.hpp"
 #include "mate/flat/simd_helper.hpp"
 
@@ -113,9 +112,6 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
   // register path only needs the consumer's operand tiles.
   using BuilderStageCount = mutlass::gemm::collective::StageCount<2>;
   using TileShapeQK       = Shape<Int<2 * kChunk>, Int<2 * kChunk>, Int<kHeadDim>>;
-  // The SQMMA operand layouts follow ArchTag: MP32 needs its own SQMMA
-  // encoding (the MP31 atom does not survive the backend on an mp_32 target),
-  // while the workspace drain path is selected separately below.
   using MmaPolicy = ChunkKdaMmaPolicy<ArchTag, Element, 2, BuilderStageCount, mutlass::gemm::KernelTmeWarpSpecialized>;
 
   using CollectiveMmaQK              = typename MmaPolicy::template Collective<TileShapeQK, StrideQ, StrideK>;
@@ -354,10 +350,6 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
           load_g_write(mutlass::make_producer_start_state_warpspecialized<PipelineLoad>()) {
     }
   };
-
-  static MUTLASS_DEVICE void init_stage_barriers(BarrierStorage*, int) {
-    // Each MUTLASS pipeline initializes its disjoint barrier range in warp zero.
-  }
 
   static MUTLASS_DEVICE void commit_warp(PipelineAsync& pipeline, PipelineState state) {
     __syncwarp();
@@ -763,9 +755,6 @@ struct Mp31ChunkKdaPrepareCollectiveTmeWarpSpecialized {
       //     C ownership pairs physical rows r/r+16 inside one warp, every warp
       //     then owns four KKT rows (tCrAcc[0..3]) and four P rows (tCrAcc[4..7]);
       //     see compute_inverse_and_p for the re-derived scatter.
-      //   MP32 (M32N32, C rows [0,16) to warps 0/1, [16,32) to warps 2/3):
-      //     Q 0-15 in the top half and K 0-15 in the bottom half, which gives
-      //     warps 0/1 the P rows and warps 2/3 the KKT rows.
       int q_row = row + kChunk;
       int k_row = row;
       MUTE_UNROLL

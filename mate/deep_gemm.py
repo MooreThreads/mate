@@ -28,10 +28,18 @@ from mate.jit.gemm.deep_gemm.paged_mqa_logits import (
 )
 from mate.jit.runtime import ffi_to_torch
 from mate.mega_moe import (
+    MegaMoEPrefillSymmBuffer as MegaMoEPrefillSymmBuffer,
+    MegaMoESymmBuffer as MegaMoESymmBuffer,
+    PrefillSymmBuffer as PrefillSymmBuffer,
     SymmBuffer as SymmBuffer,
+    check_mega_moe_support as check_mega_moe_support,
+    fp8_fp4_mega_moe as fp8_fp4_mega_moe,
     fp8_fp8_mega_moe as fp8_fp8_mega_moe,
+    get_block_m_for_mega_moe as get_block_m_for_mega_moe,
+    get_mega_moe_capabilities as get_mega_moe_capabilities,
     get_symm_buffer_for_mega_moe as get_symm_buffer_for_mega_moe,
     get_token_alignment_for_mega_moe as get_token_alignment_for_mega_moe,
+    is_mega_moe_available as is_mega_moe_available,
     transform_weights_for_mega_moe as transform_weights_for_mega_moe,
 )
 
@@ -43,12 +51,36 @@ def m_grouped_bf16_gemm_nt_contiguous(
     m_indices: torch.Tensor,
     alignment_m: int = 128,
     backend: str = "auto",
+    grouped_mode: str = "per_token",
 ):
     ragged_m_moe_gemm_16bit(
         a,
         b,
         m_indices,
         d,
+        gemm_mode=grouped_mode,
+        alignment_m=alignment_m,
+        backend=backend,
+    )
+
+
+def m_grouped_bf16_gemm_nn_contiguous(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    d: torch.Tensor,
+    m_indices: torch.Tensor,
+    alignment_m: Optional[int] = None,
+    backend: str = "auto",
+    grouped_mode: str = "per_token",
+):
+    ragged_m_moe_gemm_16bit(
+        a,
+        b,
+        m_indices,
+        d,
+        gemm_mode=grouped_mode,
+        major_a_mode="K",
+        major_b_mode="N",
         alignment_m=alignment_m,
         backend=backend,
     )
@@ -89,6 +121,7 @@ def m_grouped_fp8_gemm_nt_contiguous(
     disable_ue8m0_cast: bool = True,
     alignment_m: int = 128,
     backend: str = "auto",
+    grouped_mode: str = "per_token",
 ):
     if not disable_ue8m0_cast:
         raise Exception("m_grouped_fp8_gemm_nt_contiguous UE8M0 cast is not supported!")
@@ -98,6 +131,7 @@ def m_grouped_fp8_gemm_nt_contiguous(
         b,
         m_indices,
         d,
+        gemm_mode=grouped_mode,
         scale_granularity_mnk=recipe,
         alignment_m=alignment_m,
         backend=backend,
@@ -112,8 +146,9 @@ def m_grouped_fp8_gemm_nn_contiguous(
     recipe: Optional[Tuple[int, int, int]] = None,
     compiled_dims: str = "nk",
     disable_ue8m0_cast: bool = True,
-    alignment_m: int = 128,
+    alignment_m: Optional[int] = 128,
     backend: str = "auto",
+    grouped_mode: str = "per_token",
 ):
     _ = compiled_dims
     if not disable_ue8m0_cast:
@@ -127,11 +162,15 @@ def m_grouped_fp8_gemm_nn_contiguous(
             "m_grouped_fp8_gemm_nn_contiguous requires recipe (1, 128, 128)"
         )
 
+    if grouped_mode == "per_expert" and not b[1].is_contiguous():
+        b = (b[0], b[1].contiguous())
+
     ragged_m_moe_gemm_8bit(
         a,
         b,
         m_indices,
         d,
+        gemm_mode=grouped_mode,
         major_a_mode="K",
         major_b_mode="N",
         scale_granularity_mnk=recipe,
@@ -627,7 +666,7 @@ def fp8_mqa_logits(
     """
     kv_fp8, kv_scale = kv
     if kv_scale.dtype == torch.int32:
-        raise ValueError("int32 packed scales are MP32-only")
+        raise ValueError("int32 packed scales are not supported")
     if max_seqlen_k > 0 and clean_logits:
         raise ValueError("max_seqlen_k is not supported with clean_logits")
     if logits_dtype not in (torch.float32, torch.bfloat16):

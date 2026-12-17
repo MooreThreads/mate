@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+from typing import Optional
 
 import torch
 
@@ -35,6 +36,46 @@ MASKED_BLOCK_BY_SELECT_M = {
     128: GemmKernelBlock(num_thread=256, tile_m=128, num_buffer=4, num_squad_m=1),
     256: GemmKernelBlock(num_thread=512, tile_m=256, num_buffer=2, num_squad_m=2),
 }
+
+
+K_CONTIG_BF16_FP32_BLOCK = GemmKernelBlock(
+    num_thread=768,
+    tile_m=384,
+    tile_n=256,
+    tile_k=128,
+    num_buffer=2,
+    num_squad_m=3,
+    num_squad_n=2,
+)
+
+
+def get_k_contig_bf16_fp32_block(
+    m: int,
+    n: int,
+    num_groups: int,
+    num_mp: int,
+) -> GemmKernelBlock:
+    tiles_n = ceil_div(n, 256)
+    tiles_256 = num_groups * ceil_div(m, 256) * tiles_n
+    tiles_384 = num_groups * ceil_div(m, 384) * tiles_n
+    waves_256 = ceil_div(tiles_256, num_mp)
+    waves_384 = ceil_div(tiles_384, num_mp)
+
+    # The measured MP31 per-wave cost ratio is about 9/8, not the 3/2 tile-area ratio.
+    cost_numerator, cost_denominator = 9, 8
+    if (
+        num_mp == 56
+        and 768 <= m <= 1536
+        and m % 384 == 0
+        and n <= 2048
+        and (m <= 768 or n <= 1024)
+        and waves_384 <= 4
+    ):
+        # Low-wave small-M/N cases have a higher measured relative 384-wave cost.
+        cost_numerator, cost_denominator = 43, 32
+    use_384 = waves_384 * cost_numerator <= waves_256 * cost_denominator
+
+    return K_CONTIG_BF16_FP32_BLOCK if use_384 else GemmKernelBlock()
 
 
 PACKED_4BIT_BLOCK_BY_SELECT_M = {
@@ -336,11 +377,19 @@ class MoeGemmMubinDispatcher:
         quant_mode_a: TensorQuantMode,
         quant_mode_b: TensorQuantMode,
         major_scale_a: TensorMajor,
+        kernel_block_override: Optional[GemmKernelBlock] = None,
     ) -> GemmMubinId:
         fixed_scale_layout_a = (
             type_a in (torch.float8_e4m3fn, torch.float8_e5m2)
             and major_scale_a == TensorMajor.MN
         )
+        kernel_block = kernel_block_override
+        if kernel_block is None:
+            kernel_block = (
+                K_CONTIG_BF16_FP32_BLOCK
+                if type_a == type_b == torch.bfloat16 and type_d == torch.float32
+                else GemmKernelBlock()
+            )
 
         return GemmMubinId(
             arch=MP31_ARCH,
@@ -352,7 +401,7 @@ class MoeGemmMubinDispatcher:
             quant_mode_a=quant_mode_a,
             quant_mode_b=quant_mode_b,
             quant_tile=quant_tile,
-            kernel_block=GemmKernelBlock(),
+            kernel_block=kernel_block,
             major_a=TensorMajor.MN,
             major_b=TensorMajor.MN,
             fixed_scale_layout_a=fixed_scale_layout_a,

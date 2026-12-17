@@ -1,0 +1,269 @@
+// Parallel exact BF16 selection. Each part owns a contiguous row interval;
+// kernel boundaries publish histograms without a resident-grid assumption.
+#pragma once
+
+namespace indexer_bf16_parallel {
+constexpr int kHistogramStride = 260;
+
+struct Bf16Vector {
+  uint32_t words[4];
+};
+
+__device__ __forceinline__ Bf16Vector load8(const uint16_t* input, int64_t col, int64_t length) {
+  Bf16Vector result;
+  if (col + 8 <= length && (reinterpret_cast<uintptr_t>(input + col) & 15u) == 0) {
+    const uint4 value = *reinterpret_cast<const uint4*>(input + col);
+    result.words[0]   = value.x;
+    result.words[1]   = value.y;
+    result.words[2]   = value.z;
+    result.words[3]   = value.w;
+  } else {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t lo = col + 2 * i < length ? input[col + 2 * i] : 0u;
+      const uint32_t hi = col + 2 * i + 1 < length ? input[col + 2 * i + 1] : 0u;
+      result.words[i]   = lo | (hi << 16);
+    }
+  }
+  return result;
+}
+
+__device__ __forceinline__ uint16_t element(Bf16Vector value, int i) {
+  return static_cast<uint16_t>(value.words[i / 2] >> ((i & 1) * 16));
+}
+
+template <bool Low>
+__global__ void histogram(const uint16_t* input,
+                          int64_t         stride,
+                          int64_t         cols,
+                          const int32_t*  lengths,
+                          int             k,
+                          const int*      coarse,
+                          int*            output) {
+  __shared__ int  bins[8 * 256];
+  __shared__ int  high, above, nan_count;
+  const int       tid = threadIdx.x, part = blockIdx.x, parts = gridDim.x;
+  const int64_t   row    = blockIdx.y;
+  const int64_t   raw    = lengths ? lengths[row] : cols;
+  const int64_t   length = raw < 0 ? 0 : (raw > cols ? cols : raw);
+  const int64_t   chunk  = ((cols + parts * 8 - 1) / (parts * 8)) * 8;
+  const int64_t   start  = part * chunk;
+  const int64_t   stop   = start + chunk < length ? start + chunk : length;
+  const uint16_t* source = input + row * stride;
+  const int*      first  = coarse + row * parts * kHistogramStride;
+  int*            dest   = output + (row * parts + part) * kHistogramStride;
+  if (tid == 0) {
+    nan_count = 0;
+    high      = 0;
+    above     = 0;
+  }
+  if constexpr (Low) {
+    if (tid == 0) {
+      high      = first[part * kHistogramStride + 257];
+      nan_count = first[part * kHistogramStride + 259];
+    }
+  }
+  for (int b = 0; b < 8; ++b) bins[b * 256 + tid] = 0;
+  __syncthreads();
+  int found_nan = 0;
+  if (length > k) {
+    for (int64_t col = start + tid * 8; col < stop; col += 256 * 8) {
+      const Bf16Vector vector = load8(source, col, stop);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const uint16_t raw_value = element(vector, i);
+        const uint16_t key       = short_bf16_key(raw_value);
+        if (col + i < stop) {
+          if constexpr (Low) {
+            if ((key >> 8) == high) atomicAdd(&bins[(tid & 7) * 256 + (key & 255u)], 1);
+          } else {
+            found_nan |= (raw_value & 0x7fffu) > 0x7f80u;
+            atomicAdd(&bins[(tid & 7) * 256 + (key >> 8)], 1);
+          }
+        }
+      }
+    }
+  }
+  if constexpr (!Low) {
+    if (found_nan) atomicExch(&nan_count, 1);
+  }
+  __syncthreads();
+  int count = 0;
+  for (int b = 0; b < 8; ++b) count += bins[b * 256 + tid];
+  dest[tid] = count;
+  if (tid == 0) {
+    dest[256] = nan_count;
+    if constexpr (Low) {
+      dest[257] = high;
+      dest[258] = above;
+    }
+  }
+}
+
+// One CTA per row reduces all part histograms. Publishing the cutoff and
+// exclusive output positions avoids repeating this reduction in every part.
+template <bool Low>
+__global__ void reduce(int* coarse, int* fine, int parts, int k) {
+  __shared__ int bins[4 * 256], scan[32];
+  __shared__ int cut, above, above_high, any_nan, high_cut;
+  const int      tid = threadIdx.x, bin = tid & 255, group = tid / 256;
+  const int      lane = tid & 31, warp = tid / 32;
+  const int64_t  row    = blockIdx.x;
+  int*           first  = coarse + row * parts * kHistogramStride;
+  int*           second = fine + row * parts * kHistogramStride;
+  const int*     hist   = Low ? second : first;
+  if (tid == 0) {
+    cut        = 0;
+    above      = 0;
+    above_high = 0;
+    any_nan    = 0;
+    high_cut   = Low ? first[257] : 0;
+  }
+  __syncthreads();
+  if (tid < parts && first[tid * kHistogramStride + 256]) atomicExch(&any_nan, 1);
+  if constexpr (Low) {
+    int count_above = tid < parts ? first[tid * kHistogramStride + 258] : 0;
+    int total_above;
+    short_scan<1024>(count_above, scan, total_above);
+    if (tid == 0) above_high = total_above;
+  }
+  int count = 0;
+#pragma unroll 8
+  for (int p = group; p < parts; p += 4) count += hist[p * kHistogramStride + bin];
+  bins[tid] = count;
+  __syncthreads();
+  if (tid < 256) count = bins[tid] + bins[256 + tid] + bins[512 + tid] + bins[768 + tid];
+  __syncthreads();
+  if (tid < 256) bins[tid] = count;
+  __syncthreads();
+  short_find_cut(bins, k - above_high, &cut, &above);
+  __syncthreads();
+  if constexpr (!Low) {
+    for (int p = warp; p < parts; p += 32) {
+      int n = 0;
+#pragma unroll
+      for (int b = lane; b < 256; b += 32)
+        if (b > cut) n += first[p * kHistogramStride + b];
+#pragma unroll
+      for (int d = 16; d; d >>= 1) n += __shfl_down_sync(kMask, n, d);
+      if (lane == 0) {
+        first[p * kHistogramStride + 257] = cut;
+        first[p * kHistogramStride + 258] = n;
+        first[p * kHistogramStride + 259] = any_nan;
+      }
+    }
+  } else {
+    const int high = high_cut;
+    // Reuse bins after every warp has consumed the fine cutoff.
+    for (int p = warp; p < parts; p += 32) {
+      int n = 0;
+#pragma unroll
+      for (int b = lane; b < 256; b += 32)
+        if (b > cut) n += second[p * kHistogramStride + b];
+#pragma unroll
+      for (int d = 16; d; d >>= 1) n += __shfl_down_sync(kMask, n, d);
+      if (lane == 0) {
+        bins[p]       = n + first[p * kHistogramStride + 258];
+        bins[128 + p] = second[p * kHistogramStride + cut];
+      }
+    }
+    __syncthreads();
+    const int greater = tid < parts ? bins[tid] : 0;
+    const int equal   = tid < parts ? bins[128 + tid] : 0;
+    int       total;
+    const int greater_prefix = short_scan<1024>(greater, scan, total) - greater;
+    const int equal_prefix   = short_scan<1024>(equal, scan, total) - equal;
+    if (tid < parts) {
+      second[tid * kHistogramStride + 257] = (high << 8) | cut;
+      second[tid * kHistogramStride + 258] = greater_prefix;
+      second[tid * kHistogramStride + 259] = equal_prefix;
+      first[tid * kHistogramStride + 257]  = above_high + above;
+    }
+  }
+}
+
+__global__ void emit(const uint16_t* input,
+                     int64_t         stride,
+                     int64_t         cols,
+                     const int32_t*  lengths,
+                     int             k,
+                     const int32_t*  offsets,
+                     int             fill,
+                     const int*      coarse,
+                     const int*      fine,
+                     int32_t*        output,
+                     float*          values) {
+  __shared__ int scan[8];
+  const int      tid = threadIdx.x, part = blockIdx.x, parts = gridDim.x;
+  const int64_t  row    = blockIdx.y;
+  const int64_t  raw    = lengths ? lengths[row] : cols;
+  const int64_t  length = raw < 0 ? 0 : (raw > cols ? cols : raw);
+  const int64_t  offset = offsets ? offsets[row] : 0;
+  int32_t*       dest   = output + row * k;
+  if (length <= k) {
+    if (part == 0)
+      for (int i = tid; i < k; i += 256) {
+        dest[i] = i < length ? static_cast<int32_t>(i + offset) : fill;
+        if (values)
+          values[row * k + i] =
+              i < length ? __uint_as_float(static_cast<uint32_t>(input[row * stride + i]) << 16) : -INFINITY;
+      }
+    return;
+  }
+  const int* first  = coarse + row * parts * kHistogramStride;
+  const int* second = fine + row * parts * kHistogramStride;
+  if (second[256]) {
+    if (part == 0)
+      for (int i = tid; i < k; i += 256) {
+        dest[i] = i == 0 ? 0x3F3F3F3F : fill;
+        if (values) values[row * k + i] = -INFINITY;
+      }
+    return;
+  }
+  const int       cutoff      = second[part * kHistogramStride + 257];
+  const int       total_above = first[part * kHistogramStride + 257];
+  int             above_base  = second[part * kHistogramStride + 258];
+  int             equal_base  = second[part * kHistogramStride + 259];
+  const int64_t   chunk       = ((cols + parts * 8 - 1) / (parts * 8)) * 8;
+  const int64_t   start       = part * chunk;
+  const int64_t   stop        = start + chunk < length ? start + chunk : length;
+  const uint16_t* source      = input + row * stride;
+  for (int64_t tile = start; tile < stop; tile += 256 * 8) {
+    const int64_t    col        = tile + tid * 8;
+    const Bf16Vector vector     = load8(source, col, stop);
+    int              mask_above = 0, mask_equal = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int key = short_bf16_key(element(vector, i));
+      if (col + i < stop) {
+        mask_above |= (key > cutoff) << i;
+        mask_equal |= (key == cutoff) << i;
+      }
+    }
+    const int packed = (__popc(mask_above) << 16) | __popc(mask_equal);
+    int       total;
+    const int prefix    = block_scan(packed, scan, total) - packed;
+    int       above_pos = above_base + (prefix >> 16);
+    int       equal_pos = equal_base + (prefix & 65535);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      if (mask_above & (1 << i)) {
+        dest[above_pos] = static_cast<int32_t>(col + i + offset);
+        if (values) values[row * k + above_pos] = __uint_as_float(static_cast<uint32_t>(element(vector, i)) << 16);
+        ++above_pos;
+      }
+      if (mask_equal & (1 << i)) {
+        if (total_above + equal_pos < k) {
+          dest[total_above + equal_pos] = static_cast<int32_t>(col + i + offset);
+          if (values)
+            values[row * k + total_above + equal_pos] =
+                __uint_as_float(static_cast<uint32_t>(element(vector, i)) << 16);
+        }
+        ++equal_pos;
+      }
+    }
+    above_base += total >> 16;
+    equal_base += total & 65535;
+  }
+}
+}  // namespace indexer_bf16_parallel

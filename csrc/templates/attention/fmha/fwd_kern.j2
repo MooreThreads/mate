@@ -189,7 +189,9 @@ ffi::Array<ffi::Any> {{ func_name }} (
   int const max_num_pages_per_seq = PagedKV ? page_table.value().size(1) : 1;
   int const num_pages = PagedKV ? static_cast<int>(k.size(0)) : 0;
   int const page_size = PagedKV ? static_cast<int>(k.size(1)) : 1;
-  int const seqlen_k = PagedKV ? max_num_pages_per_seq * page_size : static_cast<int>(HasCuseqlensK ? max_seqlen_kv.value() : k.size(1));
+  int const paged_k_capacity = max_num_pages_per_seq * page_size;
+  int const seqlen_k = PagedKV ? std::min(max_seqlen_kv.value_or(paged_k_capacity), paged_k_capacity)
+                              : static_cast<int>(HasCuseqlensK ? max_seqlen_kv.value() : k.size(1));
   int const total_q = static_cast<int>(HasCuseqlensQ ? q.size(0) : batch_size * q.size(1));
   int const total_k = static_cast<int>(HasCuseqlensK ? k.size(0) : batch_size * k.size(1));
   int const headdim = static_cast<int>(q.size(-1));
@@ -212,6 +214,7 @@ ffi::Array<ffi::Any> {{ func_name }} (
   int32_t* num_splits_dynamic_ptr = metadata_ptr;
   int32_t* batch_table_ptr = HasMetadata ? &int32_ptr_sentinel : nullptr;
   int32_t* num_m_blocks_ptr = HasMetadata ? &int32_ptr_sentinel : nullptr;
+  int32_t* valid_m_blocks_prefix_ptr = HasMetadata ? &int32_ptr_sentinel : nullptr;
 
   // Split selection only observes pointer presence. Real pointers are populated after dry-run.
   mate::attention::fmha::FmhaFwdParams params {
@@ -374,6 +377,7 @@ ffi::Array<ffi::Any> {{ func_name }} (
   num_splits_dynamic_ptr = metadata_ptr;
   batch_table_ptr = HasMetadata ? metadata_ptr + b_rounded : nullptr;
   num_m_blocks_ptr = HasMetadata ? metadata_ptr + b_rounded * 2 : nullptr;
+  valid_m_blocks_prefix_ptr = HasMetadata ? metadata_ptr + b_rounded * 4 : nullptr;
 
   params.q_ptr = static_cast<void*>(q.data_ptr());
   params.k_ptr = static_cast<void*>(k.data_ptr());
@@ -435,6 +439,8 @@ ffi::Array<ffi::Any> {{ func_name }} (
     .ptr_V = static_cast<Element*>(params.v_ptr),
     .headdim_V = params.dv,
     .stride_V = {params.v_row_stride, _1{}, params.v_head_stride, HasCuseqlensK ? 0 : params.v_batch_stride},
+    .total_k = params.total_k,
+    .seqlen_k_static = params.seqlen_k,
 
     // AppendKV
     .ptr_K_new = static_cast<Element const*>(params.knew_ptr),
@@ -458,7 +464,7 @@ ffi::Array<ffi::Any> {{ func_name }} (
 
     // PageTable Args
     .ptr_pagetable = params.page_table,
-    .shape_pagetable = {HasKvBatchIdx ? params.b_k : params.b, PagedKV ? params.seqlen_k / params.page_size : 0},
+    .shape_pagetable = {HasKvBatchIdx ? params.b_k : params.b, PagedKV ? max_num_pages_per_seq : 0},
     .stride_pagetable = {params.page_table_batch_stride, _1{}},
 
     // Scale
@@ -535,6 +541,7 @@ ffi::Array<ffi::Any> {{ func_name }} (
     .num_splits_dynamic_ptr = num_splits_dynamic_ptr,
     .batch_table_ptr = batch_table_ptr,
     .num_m_blocks_ptr = num_m_blocks_ptr,
+    .valid_m_blocks_prefix_ptr = valid_m_blocks_prefix_ptr,
   };
 
   typename Kernel::Arguments kernel_arguments {
@@ -546,7 +553,7 @@ ffi::Array<ffi::Any> {{ func_name }} (
   typename Kernel::Params kernel_params = Kernel::to_underlying_arguments(kernel_arguments);
 
   musaStream_t stream = static_cast<musaStream_t>(TVMFFIEnvGetStream(q.device().device_type, q.device().device_id));
-  dim3 grid_dim = TileScheduler::get_grid_shape(kernel_params.scheduler, mp_count);
+  dim3 grid_dim = TileScheduler::get_grid_shape(kernel_params.scheduler, num_mp);
   mutlass::device_kernel<Kernel><<<grid_dim, Kernel::MaxThreadsPerBlock, Kernel::SharedStorageSize, stream>>>(kernel_params);
   MATE_CHECK_MUSA_KERNEL_LAUNCH();
 

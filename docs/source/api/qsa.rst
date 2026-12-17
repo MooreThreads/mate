@@ -71,9 +71,8 @@ flattened tensors.
 - Canonical geometry is 24 Q heads, 2 KV heads and D256. Contiguous,
   direct-paged and SplitKV kernels also accept positive divisible Hq/Hkv with
   group size up to 16. Global Q/O use logical heads, and dummy compute-tile rows
-  are zero-filled in shared memory. Structured prefill and warp specialization
-  require canonical geometry; generic paged prefill also supports local 3/1
-  heads.
+  are zero-filled in shared memory. Regular token and structured prefill accept
+  these head counts. Only warp-specialized prefill requires canonical geometry.
 - Paged K/V use ``[pages, page_size, Hkv, 256]``; reference execution also
   accepts flattened varlen K/V. Native kernels mask missing or out-of-range
   pages. ``seq_lens_q`` counts query rows per request independently of cached
@@ -85,7 +84,9 @@ flattened tensors.
   ``token_indices.shape[-1] == block_indices.shape[-1] * 4 + 3``, and
   ``block_indices.shape[-1]`` must be in ``[1, 512]``. The widest block-hint
   selection is therefore 2051 tokens, so wider selections such as 2055 must use
-  the token-only path.
+  the token-only path. With ``assume_compact_blocks=True``, each row must
+  contain a prefix of causally visible blocks followed by ``-1`` padding.
+  Repeated blocks count separately, and the partial block follows the prefix.
 - ``num_splits=None`` selects the prefill/decode schedule, and a positive
   integer sets the split count explicitly; ``1`` disables SplitKV. Warp
   specialization is opt-in. ``gate`` applies sigmoid gating, while output
@@ -93,10 +94,11 @@ flattened tensors.
   statistics; paged execution combines SplitKV statistics without repeating QK
   or PV.
 - Q/K/V, indices, metadata and optional ``out`` accept sliced views and storage
-  offsets, with concrete strides passed as runtime int64. K/V require aligned
-  unit feature strides, and the regular prefill path also requires contiguous
-  K/V. MQA score and prefill enforce the aligned Q/K layout described in
-  `MQA score`_, while MQA decode accepts broadcast Q through its LSU load path.
+  offsets, with concrete strides passed as runtime int64. Paged prefill reads
+  interleaved K/V views in place when the feature stride is one and each
+  vector starts on a 16-byte boundary. MQA score and prefill enforce the
+  aligned Q/K layout described in `MQA score`_, while MQA decode accepts
+  broadcast Q through its LSU load path.
   Native paths bind ``out`` directly and reject input/output overlap.
 
 The caller prepares valid request IDs, monotonic cumulative lengths ending at
@@ -105,6 +107,10 @@ check shape, dtype, device and layout without reading device contents.
 Warmed-up native MQA and logical/physical Core APIs support MUSA Graph
 capture/replay; replay consumes current metadata, and explicit reference
 execution is outside this guarantee.
+
+With ``MATE_DRY_RUN=1``, native paged prefill compiles the selected metadata,
+attention and optional gate kernels without launching them. The public call
+raises ``MateDryRunComplete`` after all selected stages have compiled.
 
 ``selected_kv_indices=`` accepts flattened BF16 Q/K/V with physical token
 indices instead of page translation or causal filtering. Its metadata-only

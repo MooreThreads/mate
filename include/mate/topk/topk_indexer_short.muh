@@ -1,0 +1,381 @@
+// Short BF16 exact TopK, one register-cached input pass. This is an
+// independent MATE selector; histogram/candidate design references DeepSelect.
+// Core keeps deterministic smaller-column ties; compatibility mode additionally
+// fuses valid-prefix NaN sentinel, fill and offsets (abort=False only).
+#pragma once
+
+__device__ __forceinline__ uint16_t short_bf16_key(uint16_t raw) {
+  raw = raw == 0x8000u ? 0u : raw;
+  return raw ^ ((raw & 0x8000u) ? 0xffffu : 0x8000u);
+}
+
+template <bool Transposed = false, int Copies = 1>
+__device__ __forceinline__ void short_find_cut(const int* histogram, int target, int* cut, int* above) {
+  if (threadIdx.x < kWarp) {
+    const int lane = threadIdx.x;
+    int       bins[8];
+    int       count = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const int index = Transposed ? j * kWarp + lane : lane * 8 + j;
+      bins[j]         = 0;
+#pragma unroll
+      for (int copy = 0; copy < Copies; ++copy) bins[j] += histogram[copy * 256 + index];
+      count += bins[j];
+    }
+    int suffix = count;
+#pragma unroll
+    for (int d = 1; d < kWarp; d <<= 1) {
+      const int value = __shfl_down_sync(kMask, suffix, d);
+      if (lane + d < kWarp) suffix += value;
+    }
+    const unsigned owners  = __ballot_sync(kMask, suffix >= target);
+    const int      owner   = 31 - __clz(owners);
+    const int      initial = __shfl_sync(kMask, suffix - count, owner);
+    if (lane == owner) {
+      int acc = initial;
+#pragma unroll
+      for (int j = 7; j >= 0; --j) {
+        const int digit = lane * 8 + j;
+        if (acc + bins[j] >= target) {
+          *cut   = digit;
+          *above = acc;
+          break;
+        }
+        acc += bins[j];
+      }
+    }
+  }
+}
+
+template <int Threads, bool Reuse = true, bool NeedTotal = true>
+__device__ __forceinline__ int short_scan(int value, int* scratch, int& total) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+  int       sum = value;
+#pragma unroll
+  for (int offset = 1; offset < 32; offset <<= 1) {
+    const int other = __shfl_up_sync(kMask, sum, offset);
+    if (lane >= offset) sum += other;
+  }
+  if (lane == 31) scratch[warp] = sum;
+  __syncthreads();
+  int prior = 0;
+  if constexpr (NeedTotal) total = 0;
+#pragma unroll
+  for (int w = 0; w < Threads / 32; ++w) {
+    const int count = scratch[w];
+    if (w < warp) prior += count;
+    if constexpr (NeedTotal) total += count;
+  }
+  if constexpr (Reuse) __syncthreads();
+  return prior + sum;
+}
+
+template <int Items, bool Compat, int Threads = 256>
+__global__ __launch_bounds__(Threads) void select_short_bf16(const uint16_t* __restrict__ input,
+                                                             int64_t input_stride,
+                                                             const int32_t* __restrict__ lengths,
+                                                             float* __restrict__ values,
+                                                             int32_t* __restrict__ indices,
+                                                             int64_t cols,
+                                                             int     k,
+                                                             const int32_t* __restrict__ offsets = nullptr,
+                                                             int32_t fill                        = -1,
+                                                             int32_t* __restrict__ nanflags      = nullptr) {
+  constexpr int  Banks = Items * Threads > 4096 ? 8 : 1;
+  __shared__ int histogram[Banks * 256];
+  __shared__ int high, low, above_high, above_low;
+  __shared__ int scan[Threads / 32], any_nan;
+  const int      tid = threadIdx.x;
+  const int64_t  row = blockIdx.x, base = row * input_stride;
+  const int64_t  raw_length = lengths ? static_cast<int64_t>(lengths[row]) : cols;
+  const int      length     = static_cast<int>(raw_length < 0 ? 0 : (raw_length > cols ? cols : raw_length));
+  if (length <= k) {
+    if (Compat && tid == 0 && nanflags) nanflags[row] = 0;
+    for (int i = tid; i < k; i += Threads) {
+      if (indices) {
+        int32_t id = Compat ? fill : -1;
+        if (i < length) {
+          const int64_t shift = Compat && offsets ? static_cast<int64_t>(offsets[row]) : 0;
+          id                  = static_cast<int32_t>(i + shift);
+        }
+        indices[row * k + i] = id;
+      }
+      if (values)
+        values[row * k + i] = i < length ? __uint_as_float(static_cast<uint32_t>(input[base + i]) << 16) : -INFINITY;
+    }
+    return;
+  }
+  uint32_t packed[Items / 2];
+  bool     thread_nan = false;
+#pragma unroll
+  for (int group = 0; group < Items / 8; ++group) {
+    const int       col = tid * Items + group * 8;
+    const uint16_t* ptr = input + base + col;
+    if (col + 8 <= length && (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0) {
+      const uint4 vector    = *reinterpret_cast<const uint4*>(ptr);
+      packed[group * 4]     = vector.x;
+      packed[group * 4 + 1] = vector.y;
+      packed[group * 4 + 2] = vector.z;
+      packed[group * 4 + 3] = vector.w;
+    } else {
+#pragma unroll
+      for (int pair = 0; pair < 4; ++pair) {
+        const int      a         = col + 2 * pair;
+        const uint16_t lo        = a < length ? input[base + a] : 0u;
+        const uint16_t hi        = a + 1 < length ? input[base + a + 1] : 0u;
+        packed[group * 4 + pair] = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+      }
+    }
+  }
+  for (int i = tid; i < Banks * 256; i += Threads) histogram[i] = 0;
+  if (tid == 0) {
+    any_nan = 0;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    const int      col = tid * Items + i;
+    const uint16_t raw = static_cast<uint16_t>(packed[i / 2] >> ((i & 1) * 16));
+    if (col < length) {
+      if constexpr (Compat) thread_nan |= (raw & 0x7fffu) > 0x7f80u;
+      atomicAdd(&histogram[(tid & (Banks - 1)) * 256 + (short_bf16_key(raw) >> 8)], 1);
+    }
+  }
+  if constexpr (Compat) {
+    if (thread_nan) atomicExch(&any_nan, 1);
+  }
+  __syncthreads();
+  if constexpr (Compat) {
+    if (tid == 0 && nanflags) nanflags[row] = any_nan;
+    if (any_nan) {
+      for (int i = tid; i < k; i += Threads)
+        if (indices) indices[row * k + i] = i == 0 ? 0x3f3f3f3f : fill;
+      return;
+    }
+  }
+
+  if constexpr (Banks > 1) {
+    int population_sum = 0;
+    if (tid < 256)
+      for (int bank = 0; bank < Banks; ++bank) population_sum += histogram[bank * 256 + tid];
+    __syncthreads();
+    if (tid < 256) histogram[tid] = population_sum;
+    __syncthreads();
+  }
+  short_find_cut(histogram, k, &high, &above_high);
+  __syncthreads();
+  for (int i = tid; i < Banks * 256; i += Threads) histogram[i] = 0;
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    const int      col = tid * Items + i;
+    const uint16_t key = short_bf16_key(static_cast<uint16_t>(packed[i / 2] >> ((i & 1) * 16)));
+    if (col < length && (key >> 8) == high) atomicAdd(&histogram[(tid & (Banks - 1)) * 256 + (key & 255u)], 1);
+  }
+  __syncthreads();
+  if constexpr (Banks > 1) {
+    int population_sum = 0;
+    if (tid < 256)
+      for (int bank = 0; bank < Banks; ++bank) population_sum += histogram[bank * 256 + tid];
+    __syncthreads();
+    if (tid < 256) histogram[tid] = population_sum;
+    __syncthreads();
+  }
+  short_find_cut(histogram, k - above_high, &low, &above_low);
+  __syncthreads();
+  const uint16_t score_cut = static_cast<uint16_t>((high << 8) | low);
+  // Consecutive ownership makes one prefix scan sufficient for exact
+  // smaller-column ties, including equal scores spanning warp boundaries.
+  unsigned mask_above = 0, mask_equal = 0;
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    const int      col = tid * Items + i;
+    const uint16_t raw = static_cast<uint16_t>(packed[i / 2] >> ((i & 1) * 16));
+    const uint16_t key = short_bf16_key(raw);
+    if (col < length) {
+      mask_above |= static_cast<unsigned>(key > score_cut) << i;
+      mask_equal |= static_cast<unsigned>(key == score_cut) << i;
+    }
+  }
+  const int     counts = (__popc(mask_above) << 16) | __popc(mask_equal);
+  int           total;
+  const int     prefix    = short_scan<Threads>(counts, scan, total) - counts;
+  int           above_pos = prefix >> 16;
+  int           equal_pos = above_high + above_low + (prefix & 65535);
+  const int64_t shift     = Compat && offsets ? static_cast<int64_t>(offsets[row]) : 0;
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    int slot = -1;
+    if (mask_above & (1u << i)) slot = above_pos++;
+    if (mask_equal & (1u << i)) slot = equal_pos++;
+    if (slot >= 0 && slot < k) {
+      if (indices) indices[row * k + slot] = static_cast<int32_t>(tid * Items + i + shift);
+      if (values) {
+        const uint16_t raw     = static_cast<uint16_t>(packed[i / 2] >> ((i & 1) * 16));
+        values[row * k + slot] = __uint_as_float(static_cast<uint32_t>(raw) << 16);
+      }
+    }
+  }
+}
+
+// Dense full rows can skip bounds checks and use a coalesced cutoff scan.
+template <int Threads, int Items, bool Compat>
+__global__ __launch_bounds__(Threads) void select_short_bf16_dense(
+    const uint16_t* __restrict__ input, float* __restrict__ values, int32_t* __restrict__ indices, int k, int fill) {
+  constexpr int  Cols   = Threads * Items;
+  constexpr bool Pad    = Items >= 16;
+  constexpr int  Copies = Pad ? 16 : 2;
+  using Hist            = int[256 + (Pad ? 1 : 0)];
+  __shared__ Hist coarse[Copies];
+  __shared__ int  fine[256];
+  __shared__ int  high, low, above_high, above_low, any_nan;
+  __shared__ int  scan[Threads / 32];
+  const int       tid    = threadIdx.x;
+  const int       col    = tid * Items;
+  const int64_t   row    = blockIdx.x;
+  const auto*     source = input + row * Cols;
+  uint32_t        packed[Items / 2];
+  if constexpr (Items >= 8) {
+#pragma unroll
+    for (int i = 0; i < Items / 8; ++i) {
+      const uint4 raw   = *reinterpret_cast<const uint4*>(source + col + i * 8);
+      packed[i * 4]     = raw.x;
+      packed[i * 4 + 1] = raw.y;
+      packed[i * 4 + 2] = raw.z;
+      packed[i * 4 + 3] = raw.w;
+    }
+  } else if constexpr (Items == 4) {
+    const uint2 raw = *reinterpret_cast<const uint2*>(source + col);
+    packed[0]       = raw.x;
+    packed[1]       = raw.y;
+  } else {
+    packed[0] = *reinterpret_cast<const uint32_t*>(source + col);
+  }
+  unsigned keys[Items];
+  bool     nan = false;
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    const uint16_t bits = static_cast<uint16_t>(packed[i / 2] >> ((i & 1) * 16));
+    keys[i]             = short_bf16_key(bits);
+    if constexpr (Compat) nan |= (bits & 0x7fffu) > 0x7f80u;
+  }
+  for (int i = tid; i < Copies * 256; i += Threads) coarse[i / 256][i % 256] = 0;
+  for (int i = tid; i < 256; i += Threads) fine[i] = 0;
+  if (tid == 0) any_nan = 0;
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    const unsigned key   = keys[i];
+    const unsigned digit = key >> 8;
+    atomicAdd(&coarse[tid % Copies][(digit % 8) * kWarp + digit / 8], 1);
+  }
+  if constexpr (Compat) {
+    if (__ballot_sync(kMask, nan) && (tid & 31) == 0) atomicExch(&any_nan, 1);
+  }
+  __syncthreads();
+  if constexpr (Compat) {
+    if (any_nan) {
+      for (int i = tid; i < k; i += Threads) indices[row * k + i] = i == 0 ? 0x3f3f3f3f : fill;
+      return;
+    }
+  }
+  if constexpr (Pad) {
+    if (tid < 256) {
+      int sum = 0;
+#pragma unroll
+      for (int c = 0; c < Copies; ++c) sum += coarse[c][tid];
+      coarse[0][tid] = sum;
+    }
+    __syncthreads();
+    short_find_cut<true>(coarse[0], k, &high, &above_high);
+  } else {
+    short_find_cut<true, Copies>(coarse[0], k, &high, &above_high);
+  }
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    const unsigned key = keys[i];
+    if (key >> 8 == high) {
+      const unsigned digit = key & 255u;
+      atomicAdd(fine + (digit % 8) * kWarp + digit / 8, 1);
+    }
+  }
+  __syncthreads();
+  short_find_cut<true>(fine, k - above_high, &low, &above_low);
+  __syncthreads();
+
+  const unsigned cutoff = (high << 8) | low;
+  unsigned       above = 0, equal = 0;
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    const unsigned key = keys[i];
+    above |= static_cast<unsigned>(key > cutoff) << i;
+    equal |= static_cast<unsigned>(key == cutoff) << i;
+  }
+  const int counts = (__popc(above) << 16) | __popc(equal);
+  int       total;
+  const int prefix    = short_scan<Threads, false, false>(counts, scan, total) - counts;
+  int       above_pos = prefix >> 16;
+  int       equal_pos = above_high + above_low + (prefix & 65535);
+#pragma unroll
+  for (int i = 0; i < Items; ++i) {
+    int slot = -1;
+    if (above & (1u << i)) slot = above_pos++;
+    if (equal & (1u << i)) slot = equal_pos++;
+    if (slot >= 0 && slot < k) {
+      if (indices) indices[row * k + slot] = col + i;
+      if (values) {
+        const uint16_t bits    = static_cast<uint16_t>(packed[i / 2] >> ((i & 1) * 16));
+        values[row * k + slot] = __uint_as_float(static_cast<uint32_t>(bits) << 16);
+      }
+    }
+  }
+}
+
+template <bool Compat>
+void launch_short_bf16(const uint16_t* input,
+                       int64_t         input_stride,
+                       const int32_t*  lengths,
+                       float*          values,
+                       int32_t*        indices,
+                       int64_t         rows,
+                       int64_t         cols,
+                       int             k,
+                       musaStream_t    stream,
+                       const int32_t*  offsets  = nullptr,
+                       int32_t         fill     = -1,
+                       int32_t*        nanflags = nullptr) {
+  if (!lengths && !offsets && !nanflags && k < cols && input_stride == cols &&
+      (reinterpret_cast<uintptr_t>(input) & 15u) == 0) {
+    if (cols == 1024) {
+      select_short_bf16_dense<256, 4, Compat><<<rows, 256, 0, stream>>>(input, values, indices, k, fill);
+      return;
+    }
+    if (cols == 2048) {
+      select_short_bf16_dense<256, 8, Compat><<<rows, 256, 0, stream>>>(input, values, indices, k, fill);
+      return;
+    }
+    if (cols == 4096) {
+      select_short_bf16_dense<512, 8, Compat><<<rows, 512, 0, stream>>>(input, values, indices, k, fill);
+      return;
+    }
+    if (cols == 16384 && rows <= 12) {
+      select_short_bf16_dense<1024, 16, Compat><<<rows, 1024, 0, stream>>>(input, values, indices, k, fill);
+      return;
+    }
+  }
+  if (cols <= 2048) {
+    select_short_bf16<8, Compat, 256>
+        <<<rows, 256, 0, stream>>>(input, input_stride, lengths, values, indices, cols, k, offsets, fill, nanflags);
+  } else if (cols > 4096) {
+    select_short_bf16<16, Compat, 1024>
+        <<<rows, 1024, 0, stream>>>(input, input_stride, lengths, values, indices, cols, k, offsets, fill, nanflags);
+  } else if constexpr (Compat) {
+    select_short_bf16<8, Compat, 512>
+        <<<rows, 512, 0, stream>>>(input, input_stride, lengths, values, indices, cols, k, offsets, fill, nanflags);
+  } else {
+    select_short_bf16<16, Compat, 256>
+        <<<rows, 256, 0, stream>>>(input, input_stride, lengths, values, indices, cols, k, offsets, fill, nanflags);
+  }
+}

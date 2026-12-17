@@ -17,6 +17,7 @@ from .deep_gemm_utils import DEEP_GEMM_CUDA_FLAGS
 dtype_torch2mutlass_map.setdefault(torch.float8_e4m3fn, "mutlass::float_e4m3_t")
 
 TVM_DTYPE_BF16 = "dl_bfloat16"
+TVM_DTYPE_FP16 = "dl_float16"
 TVM_DTYPE_FP8_E4M3FN = "dl_float8_e4m3fn"
 
 
@@ -44,7 +45,7 @@ GEMM_TYPE_M_GROUPED_CONTIGUOUS_PSUM = (
 )
 GEMM_TYPE_M_GROUPED_MASKED = "mate::deep_gemm::GemmType::MGroupedMasked"
 
-_SUPPORTED_KINDS = ("bf16", "fp8")
+_SUPPORTED_KINDS = ("bf16", "fp16", "fp8")
 _SUPPORTED_GEMM_TYPES = (
     GEMM_TYPE_NORMAL,
     GEMM_TYPE_BATCHED,
@@ -227,14 +228,16 @@ def _deep_gemm_gemm_config_dict(
             head_mid=0,
             head_right=0,
         )
-    if config.kind == "bf16":
+    if config.kind in ("bf16", "fp16"):
+        torch_dtype = torch.bfloat16 if config.kind == "bf16" else torch.float16
+        tvm_dtype = TVM_DTYPE_BF16 if config.kind == "bf16" else TVM_DTYPE_FP16
         render_config.update(
-            element_a=dtype_torch2mutlass_map[torch.bfloat16],
-            element_b=dtype_torch2mutlass_map[torch.bfloat16],
-            element_d=dtype_torch2mutlass_map[torch.bfloat16],
-            tvm_dtype_a=TVM_DTYPE_BF16,
-            tvm_dtype_b=TVM_DTYPE_BF16,
-            tvm_dtype_d=TVM_DTYPE_BF16,
+            element_a=dtype_torch2mutlass_map[torch_dtype],
+            element_b=dtype_torch2mutlass_map[torch_dtype],
+            element_d=dtype_torch2mutlass_map[torch_dtype],
+            tvm_dtype_a=tvm_dtype,
+            tvm_dtype_b=tvm_dtype,
+            tvm_dtype_d=tvm_dtype,
         )
     else:
         render_config.update(
@@ -270,11 +273,10 @@ def _validate_deep_gemm_gemm_kernel_config(config: DeepGemmGemmKernelConfig) -> 
             f"Expected one of {_SUPPORTED_MAJOR_B_MODES}"
         )
     if config.major_b_mode == "N" and not (
-        config.kind == "fp8" and config.gemm_type == GEMM_TYPE_M_GROUPED_CONTIGUOUS
+        config.kind in ("bf16", "fp16", "fp8")
+        and config.gemm_type == GEMM_TYPE_M_GROUPED_CONTIGUOUS
     ):
-        raise ValueError(
-            "N-major B is only supported for FP8 M-grouped contiguous GEMM"
-        )
+        raise ValueError("N-major B is only supported for M-grouped contiguous GEMM")
     if config.kind == "fp8" and config.scale_accumulation_mode not in (
         _FP8_SCALE_ACCUMULATION_MODES
     ):
@@ -381,7 +383,9 @@ def _render_deep_gemm_gemm_source(
     render_config = _deep_gemm_gemm_config_dict(kernel_config)
     render_config["func_name"] = deep_gemm_gemm_dispatch_name(kernel_config)
     template_name = (
-        "bf16_gemm_kern.j2" if kernel_config.kind == "bf16" else "fp8_gemm_1d2d_kern.j2"
+        "bf16_gemm_kern.j2"
+        if kernel_config.kind in ("bf16", "fp16")
+        else "fp8_gemm_1d2d_kern.j2"
     )
     return (
         TVM_HEADER
@@ -474,11 +478,10 @@ def select_deep_gemm_gemm_config(
         return config
     if config_m is None:
         raise ValueError("config_m must be set when config is not provided")
-    if kind == "fp8" and gemm_type in (
+    if gemm_type in (
         GEMM_TYPE_M_GROUPED_CONTIGUOUS,
         GEMM_TYPE_M_GROUPED_CONTIGUOUS_PSUM,
-        GEMM_TYPE_M_GROUPED_MASKED,
-    ):
+    ) or (kind == "fp8" and gemm_type == GEMM_TYPE_M_GROUPED_MASKED):
         return _select_fp8_grouped_config(config_m, alignment_m)
     return _select_config(config_m)
 
@@ -497,7 +500,7 @@ def _make_kernel_config(
         raise ValueError(f"Unsupported DeepGEMM GEMM kind: {kind}")
     if gemm_type not in _SUPPORTED_GEMM_TYPES:
         raise ValueError(f"Unsupported DeepGEMM GEMM type: {gemm_type}")
-    if kind == "bf16":
+    if kind in ("bf16", "fp16"):
         return DeepGemmGemmKernelConfig(
             kind=kind,
             gemm_type=gemm_type,
@@ -579,14 +582,15 @@ def get_deep_gemm_gemm_aot_configs() -> list[dict[str, object]]:
                 _make_kernel_config(kind="fp8", gemm_type=gemm_type, config=jit_config)
             )
             if gemm_type == GEMM_TYPE_M_GROUPED_CONTIGUOUS:
-                configs.append(
-                    _make_kernel_config(
-                        kind="fp8",
-                        gemm_type=gemm_type,
-                        config=jit_config,
-                        major_b_mode="N",
+                for nn_kind in ("bf16", "fp16", "fp8"):
+                    configs.append(
+                        _make_kernel_config(
+                            kind=nn_kind,
+                            gemm_type=gemm_type,
+                            config=jit_config,
+                            major_b_mode="N",
+                        )
                     )
-                )
     deduped = {}
     for kernel_config in configs:
         deduped[deep_gemm_gemm_dispatch_name(kernel_config)] = kernel_config

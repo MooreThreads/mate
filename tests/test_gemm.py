@@ -12,6 +12,11 @@ from mate.testing.utils import (
     check_gemm_sbo_signal,
 )
 from mate.testing import supported_musa_compute_capability
+from mate.jit.mubin.gemm.dispatch import (
+    MoeGemmMubinDispatcher,
+    get_k_contig_bf16_fp32_block,
+)
+from mate.jit.mubin.gemm.types import TensorMajor, TensorQuantMode
 
 
 def _pack_int4_k(x: torch.Tensor) -> torch.Tensor:
@@ -766,6 +771,81 @@ def test_masked_moe_gemm_mixed_dtype(
         block_m = res[2]
         threshold = res[3]
         check_gemm_sbo_signal(num_expert, max_m, block_m, threshold, signal, masked_m)
+
+
+def test_k_contig_bf16_fp32_uses_384x256_block():
+    dispatcher = MoeGemmMubinDispatcher.__new__(MoeGemmMubinDispatcher)
+    asm_id = dispatcher.get_k_contig_asm_id(
+        type_a=torch.bfloat16,
+        type_b=torch.bfloat16,
+        type_d=torch.float32,
+        quant_tile=128,
+        quant_mode_a=TensorQuantMode.NO_QUANT,
+        quant_mode_b=TensorQuantMode.NO_QUANT,
+        major_scale_a=TensorMajor.MN,
+    )
+
+    block = asm_id.kernel_block
+    assert (
+        block.num_thread,
+        block.tile_m,
+        block.tile_n,
+        block.tile_k,
+        block.num_buffer,
+        block.num_squad_m,
+        block.num_squad_n,
+    ) == (768, 384, 256, 128, 2, 3, 2)
+
+
+@pytest.mark.parametrize(
+    "m,n",
+    [
+        (2048, 4096),
+        (4096, 2048),
+        (2048, 7168),
+        (7168, 2048),
+        (4096, 7168),
+        (7168, 4096),
+        (5120, 8192),
+        (8192, 5120),
+    ],
+)
+def test_k_contig_bf16_fp32_moe_shapes_use_384x256_block(m, n):
+    for num_groups in range(4, 21):
+        block = get_k_contig_bf16_fp32_block(m, n, num_groups, 56)
+        assert (block.tile_m, block.tile_n, block.num_thread) == (384, 256, 768)
+
+
+@pytest.mark.parametrize(
+    "m,n,num_groups,expected_tile_m",
+    [
+        (512, 1024, 4, 256),
+        (512, 7168, 20, 256),
+        (768, 1024, 4, 256),
+        (768, 1024, 5, 384),
+        (768, 1024, 8, 256),
+        (768, 1024, 12, 384),
+        (768, 1024, 15, 256),
+        (768, 1024, 16, 256),
+        (768, 1024, 17, 256),
+        (768, 1024, 18, 256),
+        (768, 1024, 19, 384),
+        (768, 1024, 20, 384),
+        (768, 2048, 9, 256),
+        (768, 2048, 11, 256),
+        (768, 2048, 18, 384),
+        (1024, 2048, 5, 256),
+        (1024, 2048, 8, 384),
+        (1536, 1024, 8, 256),
+        (1536, 1024, 18, 384),
+        (1536, 2048, 4, 384),
+    ],
+)
+def test_k_contig_bf16_fp32_block_boundaries(m, n, num_groups, expected_tile_m):
+    block = get_k_contig_bf16_fp32_block(m, n, num_groups, 56)
+    assert block.tile_m == expected_tile_m
+    assert block.tile_n == 256
+    assert block.num_thread == (512 if expected_tile_m == 256 else 768)
 
 
 def k_grouped_contig_cases():

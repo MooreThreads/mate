@@ -588,8 +588,7 @@ def chunk_kda(
     ) = _allocate_kda_workspace(workspace_tile_shape, q.device, q.dtype)
     # Persistent K1 uses one int4 range descriptor per launched partition.
     # The MP31 launch policy consumes at most one descriptor per resident
-    # prepare CTA.  MP32 can supply a different policy without changing the
-    # workspace record ABI above.
+    # prepare CTA.
     num_seqs = cu_seqlens.numel() - 1 if cu_seqlens is not None else 1
     # Sized by the launch policy the kernel was built with, so the arch comes
     # from the same resolver that renders its ArchTag -- not from the device,

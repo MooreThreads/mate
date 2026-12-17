@@ -72,6 +72,7 @@ void {{ func_name }} (
   int32_t* batch_table_ptr = metadata_ptr + b_rounded;
   int32_t* num_m_blocks_ptr = metadata_ptr + b_rounded * 2;
   int32_t* num_nheads_in_l2_ptr = metadata_ptr + b_rounded * 3;
+  int32_t* valid_m_blocks_prefix_ptr = metadata_ptr + b_rounded * 4;
 
   // Set Params
   mate::attention::fmha::FmhaFwdParams params {
@@ -138,7 +139,14 @@ void {{ func_name }} (
     num_splits_dynamic_ptr,
     batch_table_ptr,
     num_nheads_in_l2_ptr,
+    valid_m_blocks_prefix_ptr,
     max_kvblocks_in_l2
   );
   MATE_CHECK_MUSA_KERNEL_LAUNCH();
+  if (num_ctas > 1) {
+    // The stream orders this scan after every CTA has published its counts.
+    mate::attention::fmha::build_m_block_prefix_kernel<<<1, 32, 0, stream>>>(
+        batch_size, num_m_blocks_ptr, valid_m_blocks_prefix_ptr);
+    MATE_CHECK_MUSA_KERNEL_LAUNCH();
+  }
 }

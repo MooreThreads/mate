@@ -7,6 +7,7 @@ from ....utils import ceil_div
 
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 _ELEMENT_NAME_SUFFIX = {
+    "float": "fp32",
     "mutlass::float_e4m3_t": "fp8_e4m3",
     "mutlass::float_e5m2_t": "fp8_e5m2",
     "mutlass::bfloat16_t": "bf16",
@@ -14,6 +15,7 @@ _ELEMENT_NAME_SUFFIX = {
 }
 
 FMHA_EXTRA_CUDA_CFLAGS = [
+    "--prec-div=false",
     "-Od3",
     "-DNDEBUG",
     "-fno-strict-aliasing",
@@ -129,23 +131,56 @@ def _get_tile_m(m: int, head_ratio: int, enable_packgqa: bool = None):
     return tile_m, enable_packgqa
 
 
+_MP31_SMEM_CAPACITY_BYTES = 192 * 1024
+
+# Largest Q tile (rows) that beat the smaller alternatives for each TF32 head-dim
+# pair on MTT S5000 (MP31). The cap lets short Q
+# lengths keep their natural tile and long Q lengths stop growing once the
+# extra rows cost more occupancy than they save. Pairs not listed fall back to
+# the conservative 32-row tile.
+_MP31_TF32_TILE_M_CAP = {
+    (64, 64): 128,
+    (128, 128): 192,
+    (192, 128): 128,
+    (256, 256): 64,
+}
+
+# TF32 head-dim pairs where a two-stage K/V pipeline measured faster than a
+# single stage. These pairs are bandwidth bound and the second stage does not
+# cost resident CTAs; narrower heads prefer one stage for the extra occupancy.
+_MP31_TF32_TWO_STAGE_PAIRS = {
+    (128, 512),
+    (192, 384),
+    (384, 64),
+}
+
+
+@lru_cache
+def _get_mp31_qv_smem_bytes(
+    tile_m: int,
+    tile_n: int,
+    headdim: int,
+    headdim_v: int,
+    element_size: int,
+    stages: int,
+):
+    """Estimated MP31 Qv shared storage in bytes for one pipeline stage count."""
+    smem_q = tile_m * headdim
+    smem_qv = tile_m * headdim_v
+    smem_k = tile_n * headdim * stages
+    smem_v_for_qv = tile_n * headdim_v * stages
+    smem_p = tile_m * tile_n
+    smem_v_for_pv = tile_n * headdim_v * stages
+    return (
+        smem_q + smem_qv + smem_k + smem_v_for_qv + smem_p + smem_v_for_pv
+    ) * element_size
+
+
 def _get_qv_stages_by_smem(
     tile_m: int, tile_n: int, headdim: int, headdim_v: int, element_size: int
 ):
-    smem_limit = 192 * 1024
-
-    def estimate(stages: int):
-        smem_q = tile_m * headdim
-        smem_qv = tile_m * headdim_v
-        smem_k = tile_n * headdim * stages
-        smem_v_for_qv = tile_n * headdim_v * stages
-        smem_p = tile_m * tile_n
-        smem_v_for_pv = tile_n * headdim_v * stages
-        return (
-            smem_q + smem_qv + smem_k + smem_v_for_qv + smem_p + smem_v_for_pv
-        ) * element_size
-
-    return (2, 2) if estimate(2) <= smem_limit else (1, 1)
+    size = _get_mp31_qv_smem_bytes(tile_m, tile_n, headdim, headdim_v, element_size, 2)
+    return (2, 2) if size <= _MP31_SMEM_CAPACITY_BYTES else (1, 1)
 
 
 def round_multiple(x, m):
@@ -163,6 +198,7 @@ def _get_fwd_kernel_config(
     has_qv: bool = False,
     is_fp8: bool = False,
     is_high_regpressure: bool = False,
+    is_causal: bool = False,
 ):
     packgqa_alignment = 128 // (element_size * 8)
     if headdim % packgqa_alignment != 0 or headdim_v % packgqa_alignment != 0:
@@ -170,8 +206,6 @@ def _get_fwd_kernel_config(
     headdim, headdim_v = _roundup_headdim(headdim, headdim_v)
 
     candidate_tile_m, enable_packgqa = _get_tile_m(m, head_ratio, enable_packgqa)
-    if headdim % 128 != 0:
-        candidate_tile_m = max(candidate_tile_m, 64 if is_fp8 else 32)
     if is_fp8:
         candidate_tile_m = max(candidate_tile_m, 32)
     tile_head_dim = 0
@@ -182,7 +216,7 @@ def _get_fwd_kernel_config(
         stages_k, stages_v = _get_qv_stages_by_smem(
             tile_m, tile_n, headdim, headdim_v, element_size
         )
-    elif not is_fp8:
+    elif element_size == 2:
         tile_n = 64
         if has_qv:
             match (headdim, headdim_v):
@@ -232,6 +266,55 @@ def _get_fwd_kernel_config(
                     )
                 case _:
                     assert False, f"Add config for headdim {headdim}-{headdim_v}"
+    elif element_size == 4:  # TF32: FP32 storage, TF32 MMA
+        # MP31's permuted TME K load moves one (MMA atom N = 8 x 128-bit vector)
+        # block per instruction; for 4-byte elements that fixes tile_n to 32.
+        tile_n = 32
+        if has_qv:
+            # Q, Qv, K, V and the transposed V are all live at once, so only
+            # small Q tiles fit the 192 KiB limit; keep the historic 32-row tile
+            # and let the shared-storage budget pick the K/V pipeline depth.
+            tile_m = 32
+            stages_k, stages_v = _get_qv_stages_by_smem(
+                tile_m, tile_n, headdim, headdim_v, element_size
+            )
+            if (
+                _get_mp31_qv_smem_bytes(
+                    tile_m, tile_n, headdim, headdim_v, element_size, stages_k
+                )
+                > _MP31_SMEM_CAPACITY_BYTES
+            ):
+                raise ValueError(
+                    "MP31 TF32 shared storage exceeds 192 KiB for "
+                    f"tile_m={tile_m}, tile_n={tile_n}, headdim={headdim}, "
+                    f"headdim_v={headdim_v}, has_qv=True"
+                )
+        elif (headdim, headdim_v) == (512, 512):
+            # Q/K/V for 512-wide heads cannot coexist in 192 KiB, so the kernel
+            # walks the head dimension in chunks and reuses K/V storage. The
+            # reused-operand pipeline requires two V stages on PH1.
+            tile_m = min(max(candidate_tile_m, 32), 64)
+            stages_k, stages_v, tile_head_dim = 2, 2, 128
+        else:
+            # Measured on MTT S5000 (MP31): TF32 prefers the largest Q tile that
+            # keeps enough CTAs resident, with a single K/V pipeline stage. Row
+            # counts are physical (packed heads included) so packgqa requests are
+            # judged by their packed tile length, not by the raw Q length.
+            packed_q = m * head_ratio if enable_packgqa else m
+            cap = _MP31_TF32_TILE_M_CAP.get((headdim, headdim_v), 32)
+            if (headdim, headdim_v) == (128, 128):
+                if packed_q <= 256:
+                    # Short Q is occupancy bound on this pair: 32 rows win.
+                    cap = 32
+                elif is_causal:
+                    # Causal work is halved, so a 64-row tile balances the
+                    # skipped blocks against K/V re-reads better than 192.
+                    cap = 64
+            # TF32 has no 16-row MMA atom: the shortest legal tile is 32 rows,
+            # which also covers packed GQA requests with <=16 packed rows.
+            tile_m = max(32, min(candidate_tile_m, cap))
+            stages = 2 if (headdim, headdim_v) in _MP31_TF32_TWO_STAGE_PAIRS else 1
+            stages_k = stages_v = stages
 
     if is_fp8 and not has_qv:
         match (headdim, headdim_v, is_high_regpressure):

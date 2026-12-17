@@ -1049,10 +1049,13 @@ class FmhaOperator(Operator):
         else:
             qv = qv_padded = None
 
+        sink_dtype = (
+            workload.reference_dtype
+            if workload.dtype in _FP8_DTYPES
+            else workload.dtype
+        )
         learnable_sink = (
-            torch.randn(
-                workload.num_heads_q, device=workload.device, dtype=workload.dtype
-            )
+            torch.randn(workload.num_heads_q, device=workload.device, dtype=sink_dtype)
             * 10
             if workload.learnable_sink
             else None

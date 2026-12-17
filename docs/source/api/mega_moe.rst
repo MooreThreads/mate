@@ -45,18 +45,20 @@ counts use the split prefill pipeline, which runs three stages. Prefill
 specializations are compiled per configuration; the token count is a runtime
 dimension.
 
-Activations
------------
+MP31 FP8 activations
+--------------------
 
-``activation="swiglu"`` is the default. ``activation="situ"`` is also
-supported and takes two additional positive, finite coefficients:
+``activation="swiglu"`` is the default (``gate * sigmoid(alpha * gate) * (up + beta)``):
 
-- ``activation_beta`` — required for SiTU.
-- ``activation_linear_beta`` — optional SiTU linear coefficient.
+- ``activation_clamp`` applies to both decode and split-prefill SwiGLU paths
+  (clamping ``gate <= clamp`` and ``up`` into ``[-clamp, clamp]``).
+- ``activation_alpha`` (default ``1.0``) and ``activation_beta`` (default
+  ``0.0``) support generalized SwiGLU variants such as ``SwiGLU7`` / ``GPT-OSS``
+  (``clamp=7.0, alpha=1.702, beta=1.0``).
 
-``activation_clamp`` applies to SwiGLU only and is rejected for SiTU. Pass the
-same ``activation`` value to ``get_symm_buffer_for_mega_moe`` and
-``fp8_fp8_mega_moe`` so the workspace layout matches the kernel.
+``activation="situ"`` supports both ``(activation_alpha, activation_beta)``
+(upstream ``vLLM`` ``MegaMoEActivation`` convention) and
+``(activation_beta, activation_linear_beta)`` (direct MATE convention).
 
 Prefill memory options
 ----------------------
@@ -96,14 +98,14 @@ Current Limits
 - ``intermediate_hidden`` must be divisible by ``128`` and no greater than
   ``8192``.
 - The symmetric-buffer token capacity is rounded up to a multiple of ``256``.
-- ``activation_clamp`` is not supported by the split-prefill path.
+- Split-prefill requires both hidden dimensions to be divisible by ``256``.
 - ``fp8_fp8_mega_moe`` writes into a contiguous ``torch.bfloat16`` output
   tensor.
 
 API
 ---
 
-.. py:function:: mate.deep_gemm.get_symm_buffer_for_mega_moe(group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden, use_fp8_dispatch=True, activation="swiglu", prefill_pool_capacity_ratio=1.0, prefill_l1_ring=False)
+.. py:function:: mate.deep_gemm.get_symm_buffer_for_mega_moe(group, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden, use_fp8_dispatch=True, activation="swiglu", prefill_pool_capacity_ratio=1.0, prefill_l1_ring=False, num_shared_experts=0, mma_type=None)
 
    Allocate the shared runtime workspace used by Mega MoE execution.
 
@@ -127,8 +129,31 @@ API
    Transform grouped FP8 expert weights into the layout expected by the Mega
    MoE runtime.
 
-.. py:function:: mate.deep_gemm.fp8_fp8_mega_moe(y, l1_weights, l2_weights, sym_buffer, cumulative_local_expert_recv_stats=None, recipe=(1, 1, 32), activation="swiglu", activation_clamp=None, fast_math=True, activation_beta=None, activation_linear_beta=None)
+.. py:function:: mate.deep_gemm.fp8_fp8_mega_moe(y, l1_weights, l2_weights, sym_buffer, cumulative_local_expert_recv_stats=None, recipe=(1, 1, 32), activation="swiglu", activation_clamp=None, fast_math=True, activation_beta=None, activation_linear_beta=None, activation_alpha=None, num_tokens_for_block_m=None)
 
    Run the FP8 Mega MoE expert compute path and write the result to ``y``.
    Workloads of up to ``128`` tokens use the decode kernel; larger workloads
    run serial split-prefill Stage 1, Stage 2, and Stage 3.
+
+.. py:function:: mate.deep_gemm.get_block_m_for_mega_moe(num_ranks, num_experts, num_max_tokens_per_rank, num_tokens_or_topk, num_topk_or_mma_type=None, mma_type=None)
+
+   Return the active Mega MoE ``BLOCK_M`` tile (``32`` for decode ``<= 128``
+   tokens, ``256`` for split-prefill ``> 128`` tokens).
+
+.. py:function:: mate.deep_gemm.fp8_fp4_mega_moe(y, l1_weights, l2_weights, sym_buffer, cumulative_local_expert_recv_stats=None, recipe=(1, 1, 32), activation="swiglu", activation_clamp=None, fast_math=True, activation_beta=None, activation_linear_beta=None, activation_alpha=None, num_tokens_for_block_m=None)
+
+   Unified DeepGEMM Mega MoE entrypoint for ``MEGA_MOE_MXFP8`` callers; forwards
+   FP8 routed weights to ``fp8_fp8_mega_moe`` and rejects packed FP4 weights.
+
+.. py:function:: mate.deep_gemm.get_mega_moe_capabilities(device=None)
+
+   Return device and shape capability metadata for the MP31 FP8 backend.
+
+.. py:function:: mate.deep_gemm.is_mega_moe_available(device=None)
+
+   Return ``True`` when the device can run the MP31 FP8 backend.
+
+.. py:function:: mate.deep_gemm.check_mega_moe_support(*, num_ranks, num_experts, num_topk, num_max_tokens_per_rank, hidden, intermediate_hidden, activation="swiglu", use_fp8_dispatch=True, num_shared_experts=0, mma_type=None, device=None)
+
+   Validate whether a Mega MoE configuration is supported, returning
+   ``(supported, reason)``.

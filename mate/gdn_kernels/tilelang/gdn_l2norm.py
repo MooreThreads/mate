@@ -1,37 +1,44 @@
 import torch
+from mate.execution_context import skip_kernel_launch_if_dry_run
+from mate.gdn_kernels.tilelang.gdn_utils import (
+    index_cast_macro,
+    large_offset_pass_configs,
+    needs_large_offsets,
+    without_tiny_offset_hint,
+)
 import tilelang
 import tilelang.language as T
 
 __all__ = ["gdn_l2norm_"]
 
 
-@tilelang.jit(
-    pass_configs={
-        tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False,
-        tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
-        tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
-        tilelang.PassConfigKey.TL_ENABLE_MUSA_BURST: True,
-        tilelang.PassConfigKey.TL_ENABLE_REDUCE_BURST: True,
-        tilelang.PassConfigKey.TL_DISABLE_SAFE_MEMORY_ACCESS: True,
-        tilelang.PassConfigKey.TL_DISABLE_INDEX_TYPE_PROMOTION: True,
-        tilelang.PassConfigKey.TL_DISABLE_DATA_RACE_CHECK: True,
-    },
-    compile_flags=[
-        "-O3",
-        "-fno-signed-zeros",
-        "-mllvm",
-        "-mtgpu-if-convert=1",
-        "-mllvm",
-        "-misched=mtgpu-max-ilp",
-        "-mllvm",
-        "-mtgpu-tiny-offset-hint=1",
-        "-mllvm",
-        "-misched-recompute-slotindex=1",
-        "-mllvm",
-        "-mtgpu-combine-fop-instr=1",
-    ],
-)
-def tilelang_gdn_l2norm(qkva_dtype, rows_per_block, lanes_per_row):
+_L2NORM_PASS_CONFIGS = {
+    tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False,
+    tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
+    tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
+    tilelang.PassConfigKey.TL_ENABLE_MUSA_BURST: True,
+    tilelang.PassConfigKey.TL_ENABLE_REDUCE_BURST: True,
+    tilelang.PassConfigKey.TL_DISABLE_SAFE_MEMORY_ACCESS: True,
+    tilelang.PassConfigKey.TL_DISABLE_INDEX_TYPE_PROMOTION: True,
+    tilelang.PassConfigKey.TL_DISABLE_DATA_RACE_CHECK: True,
+}
+_L2NORM_COMPILE_FLAGS = [
+    "-O3",
+    "-fno-signed-zeros",
+    "-mllvm",
+    "-mtgpu-if-convert=1",
+    "-mllvm",
+    "-misched=mtgpu-max-ilp",
+    "-mllvm",
+    "-mtgpu-tiny-offset-hint=1",
+    "-mllvm",
+    "-misched-recompute-slotindex=1",
+    "-mllvm",
+    "-mtgpu-combine-fop-instr=1",
+]
+
+
+def _gdn_l2norm_builder(qkva_dtype, rows_per_block, lanes_per_row, large_offsets=False):
     batch = T.dynamic("batch")
     num_tokens = T.dynamic("num_tokens")
     num_heads = T.dynamic("num_heads")
@@ -40,9 +47,11 @@ def tilelang_gdn_l2norm(qkva_dtype, rows_per_block, lanes_per_row):
     num_shuffles = lanes_per_row.bit_length() - 1
     threads = rows_per_block * lanes_per_row
 
-    x_stride_b = T.dynamic("x_stride_b")
-    x_stride_t = T.dynamic("x_stride_t")
-    x_stride_h = T.dynamic("x_stride_h")
+    idx_dtype = "int64" if large_offsets else "int32"
+    idx = index_cast_macro(large_offsets)
+    x_stride_b = T.dynamic("x_stride_b", idx_dtype)
+    x_stride_t = T.dynamic("x_stride_t", idx_dtype)
+    x_stride_h = T.dynamic("x_stride_h", idx_dtype)
     x_shape = (batch, num_tokens, num_heads, D)
     x_strides = (x_stride_b, x_stride_t, x_stride_h, 1)
 
@@ -76,7 +85,7 @@ def tilelang_gdn_l2norm(qkva_dtype, rows_per_block, lanes_per_row):
                 for i in T.vectorized(vec_size):
                     j_d = lane * vec_size + i
                     x_local[i] = T.cast(
-                        x[batch_idx, token_idx, head_idx, j_d], "float32"
+                        x[idx(batch_idx), idx(token_idx), idx(head_idx), j_d], "float32"
                     )
                     norm2_local[0] += x_local[i] * x_local[i]
 
@@ -87,7 +96,7 @@ def tilelang_gdn_l2norm(qkva_dtype, rows_per_block, lanes_per_row):
 
                 for i in T.vectorized(vec_size):
                     j_d = lane * vec_size + i
-                    x[batch_idx, token_idx, head_idx, j_d] = T.cast(
+                    x[idx(batch_idx), idx(token_idx), idx(head_idx), j_d] = T.cast(
                         x_local[i] * T.rsqrt(norm2_local[0] + eps),
                         qkva_dtype,
                     )
@@ -104,8 +113,18 @@ def tilelang_gdn_l2norm(qkva_dtype, rows_per_block, lanes_per_row):
     symbol = (
         f"tilelang_gdn_l2norm_kernel_q{_symbol_part(qkva_dtype)}"
         f"_r{rows_per_block}_l{lanes_per_row}"
+        f"{'_i64' if large_offsets else ''}"
     )
     return tilelang_gdn_l2norm_kernel.with_attr("global_symbol", symbol)
+
+
+tilelang_gdn_l2norm = tilelang.jit(
+    pass_configs=_L2NORM_PASS_CONFIGS, compile_flags=_L2NORM_COMPILE_FLAGS
+)(_gdn_l2norm_builder)
+tilelang_gdn_l2norm_large = tilelang.jit(
+    pass_configs=large_offset_pass_configs(_L2NORM_PASS_CONFIGS),
+    compile_flags=without_tiny_offset_hint(_L2NORM_COMPILE_FLAGS),
+)(_gdn_l2norm_builder)
 
 
 def gdn_l2norm_(
@@ -129,10 +148,14 @@ def gdn_l2norm_(
             "gdn_l2norm_ requires 1 <= rows_per_block * lanes_per_row <= 1024."
         )
 
-    kernel = tilelang_gdn_l2norm(
+    large_offsets = needs_large_offsets(x)
+    l2norm_jit = tilelang_gdn_l2norm_large if large_offsets else tilelang_gdn_l2norm
+    kernel = l2norm_jit(
         qkva_dtype=x.dtype,
         rows_per_block=rows_per_block,
         lanes_per_row=lanes_per_row,
+        large_offsets=large_offsets,
     )
-    kernel(x, float(eps))
+    if not skip_kernel_launch_if_dry_run():
+        kernel(x, float(eps))
     return x

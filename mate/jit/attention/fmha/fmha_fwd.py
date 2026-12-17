@@ -1,4 +1,5 @@
 import functools
+import os
 from pathlib import Path
 import torch
 from typing import Optional, Dict, Any, Mapping, Sequence, cast
@@ -34,6 +35,7 @@ from ....execution_context import is_fake_mode, skip_kernel_launch_if_dry_run
 
 
 FMHA_FWD_EXTRA_CUDA_CFLAGS = [
+    "--prec-div=false",
     "-Od3",
     "-O2",
     "-DNDEBUG",
@@ -47,28 +49,39 @@ FMHA_FWD_EXTRA_CUDA_CFLAGS = [
 ]
 
 _MCC_FMHA_WORKAROUND_CUTOFF = Version("5.2.0")
-_MCC_FMHA_FP16_CVT_WORKAROUND_CUTOFF = Version("5.3.0")
+_MCC_BST_OVERLAP_CUTOFF = Version("5.3.0")
+_FMHA_FP8_SIMD_CVT_OPT_IN = os.environ.get("MATE_FMHA_FP8_SIMD_CVT_OPT_IN", "0")
+if _FMHA_FP8_SIMD_CVT_OPT_IN not in ("0", "1"):
+    raise ValueError("MATE_FMHA_FP8_SIMD_CVT_OPT_IN must be '0' or '1'")
 
 
 def _get_fmha_fwd_extra_cuda_cflags(config: Mapping[str, object]) -> list[str]:
     flags = list(FMHA_FWD_EXTRA_CUDA_CFLAGS)
+    if config.get("batch_invariant"):
+        flags.append("-DMATE_ENABLE_BATCH_INVARIANT")
+    if config.get("disable_v_guard"):
+        flags.append("-DMATE_FMHA_DISABLE_V_GUARD")
     mcc_version = get_mcc_version()
-    if mcc_version is not None and mcc_version < _MCC_FMHA_WORKAROUND_CUTOFF:
-        flags.extend(("-fno-slp-vectorize", "-DMATE_FMHA_USE_SCALAR_EXP2"))
-    if (
-        mcc_version is not None
-        and _MCC_FMHA_WORKAROUND_CUTOFF
-        <= mcc_version
-        < _MCC_FMHA_FP16_CVT_WORKAROUND_CUTOFF
-        and config.get("element") == "mutlass::half_t"
+    element = config.get("element")
+    is_fp8 = element in ("mutlass::float_e4m3_t", "mutlass::float_e5m2_t")
+    scalar_cvt = (mcc_version is None or mcc_version < _MCC_BST_OVERLAP_CUTOFF) and (
+        element == "mutlass::half_t" or (is_fp8 and _FMHA_FP8_SIMD_CVT_OPT_IN == "0")
+    )
+    if scalar_cvt or (
+        mcc_version is not None and mcc_version < _MCC_FMHA_WORKAROUND_CUTOFF
     ):
-        flags.append("-DMATE_FMHA_USE_SCALAR_FP16_CVT")
+        flags.extend(("-fno-slp-vectorize", "-DMATE_FMHA_USE_SCALAR_EXP2"))
+    if scalar_cvt:
+        flags.append("-DMATE_FMHA_USE_SCALAR_CVT")
     return flags
 
 
 def _fmha_fwd_encode(config: Mapping[str, object]) -> str:
-    uri = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
-    return f"fmha_fwd_{uri}"
+    payload = [config, _get_fmha_fwd_extra_cuda_cflags(config)]
+    uri = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    # Rebuild metadata-backed kernels to pick up multi-CTA prefix scheduling.
+    prefix = "fmha_fwd_v3" if config.get("has_metadata") else "fmha_fwd"
+    return f"{prefix}_{uri}"
 
 
 def _fmha_fwd_render_config(config: Mapping[str, object]) -> dict[str, object]:
@@ -101,7 +114,7 @@ def _dtype_bits(dtype: torch.dtype) -> int:
 
 @functools.cache
 def _paged_kv_tme_page_size(dtype: torch.dtype) -> int:
-    return 128 if _dtype_bits(dtype) == 8 else 64
+    return 1024 // _dtype_bits(dtype)
 
 
 @functools.cache
@@ -702,7 +715,9 @@ def _fmha_fwd(
     if page_table is not None:
         max_num_pages_per_seq = page_table.shape[1]
         num_pages, page_size = k.shape[:2]
-        seqlen_k = max_num_pages_per_seq * page_size
+        # Keep the page-table capacity separate from the scalar logical length.
+        capacity = max_num_pages_per_seq * page_size
+        seqlen_k = capacity if max_seqlen_k is None else min(max_seqlen_k, capacity)
     else:
         num_pages, page_size = 0, 1
         seqlen_k = k.shape[-3]
@@ -740,8 +755,13 @@ def _fmha_fwd(
         )
     ), "inputs must be on MUSA device"
 
-    assert q.dtype in (torch.float16, torch.bfloat16, *_FP8_DTYPES), (
-        "inputs must be float16, bfloat16, float8_e4m3fn, or float8_e5m2"
+    if q.dtype == torch.float32 and torch.musa.get_device_capability(q.device) != (
+        3,
+        1,
+    ):
+        raise ValueError("TF32 attention forward requires MP31")
+    assert q.dtype in (torch.float16, torch.bfloat16, torch.float32, *_FP8_DTYPES), (
+        "inputs must be float16, bfloat16, float32 (TF32), float8_e4m3fn, or float8_e5m2"
     )
     assert q.dtype == k.dtype == v.dtype, "inputs must have the same dtype"
     if q.dtype in (torch.float16, torch.bfloat16) and (
@@ -1039,7 +1059,7 @@ def _fmha_fwd(
     # Metadata
     # If not provided, fallback to SingleTileScheduler.
     if scheduler_metadata is not None:
-        assert scheduler_metadata.shape[0] >= batch_rounded * 4, (
+        assert scheduler_metadata.shape[0] >= batch_rounded * 5 + 1, (
             "metadata buffer is too small"
         )
 
@@ -1064,6 +1084,7 @@ def _fmha_fwd(
         q_v is not None,
         q.dtype in _FP8_DTYPES,
         is_local and attention_chunk != 0,
+        is_causal=is_causal,
     )
     multi_chunk = tile_head_dim > 0
     # print(
@@ -1122,6 +1143,13 @@ def _fmha_fwd(
     }
     if return_max_logits:
         constexpr_dict["has_max_logits"] = True
+    if os.getenv("MATE_ENABLE_BATCH_INVARIANT") == "1":
+        constexpr_dict["batch_invariant"] = True
+    if os.getenv("MATE_FMHA_DISABLE_V_GUARD") == "1" and (
+        cu_seqlens_k is not None or seqused_k is not None or page_table is not None
+    ):
+        # Select a separate module so a cached guarded kernel cannot be reused.
+        constexpr_dict["disable_v_guard"] = True
     # print(f"tile_m: {tile_m}, tile_n: {tile_n}")
 
     dispatch_name, mod = _fmha_fwd_module(constexpr_dict)

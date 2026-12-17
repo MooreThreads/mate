@@ -46,8 +46,6 @@ struct ChunkKdaRecurrenceArguments {
 
 // Architecture collectives provide their own SQMMA/TME layouts and pipelines,
 // but K1 and K2 must agree on this problem/workspace/scheduling contract.
-// Keeping the contract free of an ArchTag lets MP31 and MP32 builders reuse it
-// without pretending that their collectives are interchangeable.
 template <class Element_, class CuSeqlensElement_, class LogicalShape_, class SchedulePolicy_, class... Options_>
 struct ChunkKdaPrefillComponents {
   using Element             = Element_;

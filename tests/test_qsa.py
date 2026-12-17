@@ -5,6 +5,11 @@ import math
 import pytest
 import torch
 
+from mate.execution_context import (
+    MateDryRunComplete,
+    dry_run_context,
+    is_dry_run_enabled,
+)
 from mate.qsa_interface import (
     qsa_indexer_mqa_score,
     qsa_mqa_decode,
@@ -18,6 +23,7 @@ from mate.qsa_kernels.core import (
     run_qsa_core_paged_splitk,
 )
 from mate.qsa_kernels.mqa import run_qsa_mqa_score_packed
+from mate.testing.arch import supported_musa_compute_capability
 from mate.testing.qsa import (
     expand_qsa_block_indices,
     mqa_decode_reference,
@@ -409,6 +415,141 @@ def test_qsa_attention_interleaved_requests(musa, dtype, layout):
     )
     grouped = qsa_sparse_attention(q[order], k, v, indices[order], **grouped_options)
     torch.testing.assert_close(grouped, expected[order], rtol=0.02, atol=0.002)
+
+
+def test_qsa_prefill_rejects_mismatched_page_size():
+    query, key, value, indices, options = _attention_inputs("cpu", torch.bfloat16)
+    options["page_size"] = 8
+    with pytest.raises(ValueError, match="page_size"):
+        qsa_sparse_attention(query, key, value, indices, backend="reference", **options)
+
+
+@supported_musa_compute_capability([31])
+@pytest.mark.parametrize("layout", ["interleaved", "dense_key", "dense_value"])
+@pytest.mark.parametrize(
+    "heads,kv_heads,structured,dtype",
+    [
+        (3, 1, False, torch.float16),
+        (12, 2, False, torch.bfloat16),
+        (12, 2, True, torch.bfloat16),
+        (32, 2, True, torch.float16),
+    ],
+)
+def test_qsa_interleaved_paged_prefill(
+    musa, layout, heads, kv_heads, structured, dtype
+):
+    rows = 6 if structured else 7
+    query, key, value, indices, options = _attention_inputs(
+        musa, dtype, rows=rows, width=2051, heads=heads, kv_heads=kv_heads
+    )
+    if structured:
+        blocks = torch.full((rows, 512), -1, device=musa, dtype=torch.int32)
+        blocks[:, :16] = torch.arange(16, device=musa, dtype=torch.int32)
+        indices, _ = expand_qsa_block_indices(
+            blocks, options["query_positions"], output_width=2051
+        )
+        options["block_indices"] = blocks
+    expected, _ = _attention_reference(query, key, value, indices, options)
+    dense = qsa_sparse_attention(query, key, value, indices, num_splits=1, **options)
+    torch.testing.assert_close(dense, expected, rtol=0.02, atol=0.002)
+    cache = torch.stack((key, value), dim=-2)
+    key_view, value_view = cache.unbind(-2)
+    if layout == "dense_key":
+        key_view = key
+    elif layout == "dense_value":
+        value_view = value
+    for _ in range(5):
+        result = qsa_sparse_attention(
+            query, key_view, value_view, indices, num_splits=1, **options
+        )
+        torch.testing.assert_close(result, expected, rtol=0.02, atol=0.002)
+        torch.testing.assert_close(result, dense, rtol=0, atol=0)
+
+
+@pytest.mark.mate_dry_run
+@supported_musa_compute_capability([31])
+@pytest.mark.parametrize("mode", ["token", "structured", "compact", "splitkv"])
+def test_qsa_interleaved_paged_dry_run(musa, mode):
+    rows = 7
+    query = torch.zeros(rows, 12, 256, device=musa, dtype=torch.bfloat16)
+    cache = query.new_zeros(1, 16, 2, 2, 256)
+    key, value = cache.unbind(-2)
+    indices = torch.full((rows, 2051), -1, device=musa, dtype=torch.int32)
+    indices[:, :4] = torch.arange(4, dtype=torch.int32, device=musa)
+    blocks = None
+    if mode in ("structured", "compact"):
+        blocks = indices.new_full((rows, 512), -1)
+        blocks[:, 0] = 0
+    output = torch.full_like(query, 17)
+    options = dict(
+        block_table=indices.new_zeros((1, 1)),
+        seq_lens_k=indices.new_full((1,), 4),
+        query_positions=indices.new_full((rows,), 3),
+        block_indices=blocks,
+        assume_compact_blocks=mode == "compact",
+        gate=query.new_zeros(rows, 12),
+        num_splits=2 if mode == "splitkv" else 1,
+        out=output,
+    )
+    if is_dry_run_enabled():
+        qsa_sparse_attention(query, key, value, indices, **options)
+        pytest.fail("dry-run did not signal completion")
+    with dry_run_context(allow_non_fake_inputs=True), pytest.raises(MateDryRunComplete):
+        qsa_sparse_attention(query, key, value, indices, **options)
+    torch.testing.assert_close(output, torch.full_like(output, 17), rtol=0, atol=0)
+
+
+@supported_musa_compute_capability([31])
+@pytest.mark.parametrize("pages", [(1 << 27) - 1, 1 << 27])
+def test_qsa_prefill_int32_capacity(musa, pages):
+    query = torch.zeros(7, 12, 256, device=musa, dtype=torch.bfloat16)
+    cache = query.new_zeros(1, 16, 2, 2, 256)
+    key, value = cache.unbind(-2)
+    value[:, -1].fill_(1)
+    indices = torch.full((7, 2051), -1, device=musa, dtype=torch.int32)
+    indices[:, 0] = 15
+    result = qsa_sparse_attention(
+        query,
+        key.expand(pages, -1, -1, -1),
+        value.expand(pages, -1, -1, -1),
+        indices,
+        block_table=indices.new_full((1, 1), pages - 1),
+        page_size=16,
+        query_positions=indices.new_full((7,), 15),
+        seq_lens_k=indices.new_full((1,), 16),
+        num_splits=1,
+    )
+    torch.testing.assert_close(result, torch.ones_like(query), rtol=0, atol=0)
+
+
+@supported_musa_compute_capability([31])
+def test_qsa_prefill_compact_repeated_blocks(musa):
+    counts = torch.tensor([0, 1, 2, 15, 16, 512], device=musa, dtype=torch.int32)
+    rows = counts.numel()
+    query = torch.zeros(rows, 12, 256, device=musa, dtype=torch.bfloat16)
+    cache = query.new_zeros(1, 16, 2, 2, 256)
+    key, value = cache.unbind(-2)
+    value[:, 4].fill_(1)
+    slots = torch.arange(512, device=musa, dtype=torch.int32)
+    blocks = torch.where(slots < counts[:, None], 0, -1).int()
+    positions = counts.new_full((rows,), 4)
+    indices, _ = expand_qsa_block_indices(blocks, positions)
+    result = qsa_sparse_attention(
+        query,
+        key,
+        value,
+        indices,
+        block_indices=blocks,
+        block_table=counts.new_zeros((1, 1)),
+        query_positions=positions,
+        seq_lens_k=counts.new_full((1,), 5),
+        num_splits=1,
+        assume_compact_blocks=True,
+    )
+    expected = (4 * counts.float() + 1).reciprocal().to(query.dtype)
+    torch.testing.assert_close(
+        result, expected[:, None, None].expand_as(query), rtol=0.01, atol=0
+    )
 
 
 @pytest.mark.parametrize("ws", [False, True])

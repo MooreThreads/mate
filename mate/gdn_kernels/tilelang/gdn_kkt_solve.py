@@ -1,37 +1,44 @@
 from typing import Optional
 
 import torch
+from mate.execution_context import skip_kernel_launch_if_dry_run
+from mate.gdn_kernels.tilelang.gdn_utils import (
+    index_cast_macro,
+    large_offset_pass_configs,
+    needs_large_offsets,
+    without_tiny_offset_hint,
+)
 import tilelang
 import tilelang.language as T
 
 __all__ = ["kkt_solve"]
 
 
-@tilelang.jit(
-    pass_configs={
-        tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False,
-        tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: False,
-        tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
-        tilelang.PassConfigKey.TL_ENABLE_MUSA_BURST: True,
-        tilelang.PassConfigKey.TL_DISABLE_SAFE_MEMORY_ACCESS: True,
-        tilelang.PassConfigKey.TL_DISABLE_INDEX_TYPE_PROMOTION: True,
-    },
-    compile_flags=[
-        "-Od3",
-        "-fno-signed-zeros",
-        "-mllvm",
-        "-mtgpu-if-convert=1",
-        "-mllvm",
-        "-misched=mtgpu-max-ilp",
-        "-mllvm",
-        "-mtgpu-tiny-offset-hint=1",
-        "-mllvm",
-        "-misched-recompute-slotindex=1",
-        "-mllvm",
-        "-mtgpu-combine-fop-instr=1",
-    ],
-)
-def tilelang_kkt_solve(
+_KKT_PASS_CONFIGS = {
+    tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False,
+    tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: False,
+    tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
+    tilelang.PassConfigKey.TL_ENABLE_MUSA_BURST: True,
+    tilelang.PassConfigKey.TL_DISABLE_SAFE_MEMORY_ACCESS: True,
+    tilelang.PassConfigKey.TL_DISABLE_INDEX_TYPE_PROMOTION: True,
+}
+_KKT_COMPILE_FLAGS = [
+    "-Od3",
+    "-fno-signed-zeros",
+    "-mllvm",
+    "-mtgpu-if-convert=1",
+    "-mllvm",
+    "-misched=mtgpu-max-ilp",
+    "-mllvm",
+    "-mtgpu-tiny-offset-hint=1",
+    "-mllvm",
+    "-misched-recompute-slotindex=1",
+    "-mllvm",
+    "-mtgpu-combine-fop-instr=1",
+]
+
+
+def _kkt_solve_builder(
     H,
     Hg,
     DK,
@@ -41,6 +48,7 @@ def tilelang_kkt_solve(
     b_dtype,
     seqlen_dtype,
     is_varlen,
+    large_offsets=False,
 ):
     data_batch_size = T.dynamic("data_batch_size")
     real_batch_size = T.dynamic("real_batch_size")
@@ -52,9 +60,11 @@ def tilelang_kkt_solve(
     b_shape = (data_batch_size, num_tokens, H)
     heads_per_k = H // Hg
 
-    k_stride_b = T.dynamic("k_stride_b")
-    k_stride_t = T.dynamic("k_stride_t")
-    k_stride_h = T.dynamic("k_stride_h")
+    stride_dtype = "int64" if large_offsets else "int32"
+    idx = index_cast_macro(large_offsets)
+    k_stride_b = T.dynamic("k_stride_b", stride_dtype)
+    k_stride_t = T.dynamic("k_stride_t", stride_dtype)
+    k_stride_h = T.dynamic("k_stride_h", stride_dtype)
     k_strides = (k_stride_b, k_stride_t, k_stride_h, 1)
 
     @T.macro
@@ -127,11 +137,11 @@ def tilelang_kkt_solve(
         # Load b
         if right <= seq_end_idx:
             for j_s in T.Parallel(block_S):
-                b_shared[j_s] = b[data_batch_idx, left + j_s, bh]
+                b_shared[j_s] = b[idx(data_batch_idx), idx(left + j_s), bh]
         else:
             for j_s in T.Parallel(block_S):
                 if left + j_s < seq_end_idx:
-                    b_shared[j_s] = b[data_batch_idx, left + j_s, bh]
+                    b_shared[j_s] = b[idx(data_batch_idx), idx(left + j_s), bh]
                 else:
                     b_shared[j_s] = 0
         # Prepare the two 32x32 diagonal blocks.
@@ -184,7 +194,9 @@ def tilelang_kkt_solve(
         T.warpgroup_commit_batch()
         for k_s, k_t in T.Parallel(32, 32):
             if k_s < valid_seqs:
-                a[data_batch_idx, left + k_s, bh, k_t] = a32i0_shared[k_s, k_t]
+                a[idx(data_batch_idx), idx(left + k_s), bh, k_t] = a32i0_shared[
+                    k_s, k_t
+                ]
         T.warpgroup_wait(0)
         T.copy(a32o_fragment, a32o2_shared)
         T.sync_threads()
@@ -192,16 +204,18 @@ def tilelang_kkt_solve(
         T.warpgroup_commit_batch()
         for k_s, k_t in T.Parallel(32, 32):
             if 32 + k_s < valid_seqs:
-                a[data_batch_idx, left + 32 + k_s, bh, 32 + k_t] = a32i1_shared[
-                    k_s, k_t
-                ]
+                a[idx(data_batch_idx), idx(left + 32 + k_s), bh, 32 + k_t] = (
+                    a32i1_shared[k_s, k_t]
+                )
         T.warpgroup_wait(0)
         for k_s, k_t in T.Parallel(32, 32):
             if 32 + k_s < valid_seqs:
-                a[data_batch_idx, left + 32 + k_s, bh, k_t] = a32o_fragment[k_s, k_t]
+                a[idx(data_batch_idx), idx(left + 32 + k_s), bh, k_t] = a32o_fragment[
+                    k_s, k_t
+                ]
         for k_s, k_t in T.Parallel(32, 32):
             if k_s < valid_seqs:
-                a[data_batch_idx, left + k_s, bh, 32 + k_t] = 0
+                a[idx(data_batch_idx), idx(left + k_s), bh, 32 + k_t] = 0
 
     if is_varlen:
 
@@ -311,7 +325,31 @@ def tilelang_kkt_solve(
                     a,
                 )
 
-    return tilelang_kkt_solve_kernel
+    def _symbol_part(value):
+        return (
+            str(value)
+            .replace("torch.", "")
+            .replace(".", "p")
+            .replace("-", "m")
+            .replace(" ", "_")
+        )
+
+    symbol = (
+        f"tilelang_kkt_solve_kernel_h{H}_hg{Hg}_dk{DK}_cs{chunk_size}"
+        f"_q{_symbol_part(qkva_dtype)}_b{_symbol_part(b_dtype)}"
+        f"_seq{_symbol_part(seqlen_dtype)}_var{int(is_varlen)}"
+        f"{'_i64' if large_offsets else ''}"
+    )
+    return tilelang_kkt_solve_kernel.with_attr("global_symbol", symbol)
+
+
+tilelang_kkt_solve = tilelang.jit(
+    pass_configs=_KKT_PASS_CONFIGS, compile_flags=_KKT_COMPILE_FLAGS
+)(_kkt_solve_builder)
+tilelang_kkt_solve_large = tilelang.jit(
+    pass_configs=large_offset_pass_configs(_KKT_PASS_CONFIGS),
+    compile_flags=without_tiny_offset_hint(_KKT_COMPILE_FLAGS),
+)(_kkt_solve_builder)
 
 
 def kkt_solve(
@@ -338,7 +376,9 @@ def kkt_solve(
         (batch_size, num_tokens, H, chunk_size), dtype=k.dtype, device=k.device
     )
 
-    tilelang_kkt_solve_kernel = tilelang_kkt_solve(
+    large_offsets = needs_large_offsets(k, b, a)
+    kkt_jit = tilelang_kkt_solve_large if large_offsets else tilelang_kkt_solve
+    tilelang_kkt_solve_kernel = kkt_jit(
         H,
         Hg,
         K,
@@ -348,10 +388,12 @@ def kkt_solve(
         seqlen_dtype=seqlen_dtype,
         accum_dtype="float32",
         is_varlen=is_varlen,
+        large_offsets=large_offsets,
     )
-    if is_varlen:
-        tilelang_kkt_solve_kernel(k, b, cu_seqlens, a)
-    else:
-        tilelang_kkt_solve_kernel(k, b, a, num_chunks)
+    if not skip_kernel_launch_if_dry_run():
+        if is_varlen:
+            tilelang_kkt_solve_kernel(k, b, cu_seqlens, a)
+        else:
+            tilelang_kkt_solve_kernel(k, b, a, num_chunks)
 
     return a

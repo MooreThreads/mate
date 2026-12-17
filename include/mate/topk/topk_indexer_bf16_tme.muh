@@ -1,0 +1,249 @@
+// Exact BF16 TME selector for MATE. The transaction protocol is adapted from
+// DeepSelect; its MIT notice is retained inline below. Selection/tie logic
+// preserves MATE's smaller-column and signed-zero contracts. No approximate
+// threshold pruning.
+/*
+ * MIT License
+ *
+ * Copyright (c) 2025 DeepSeek
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+#pragma once
+
+using IndexerTmeLoad = mute::MP31_TME_LOAD_2D<mute::TME::SmemSwizzleGranularity::NONE,
+                                              mute::TME::SmemSwizzleStride::B256,
+                                              mute::TME::SmemSwizzleLine::B256,
+                                              mute::TME::CacheHint::CACHE_NORMAL,
+                                              mute::TME::CacheHint::CACHE_NONE,
+                                              mute::PrefetchSize::NONE>;
+
+constexpr uint32_t kIndexerBarrier = 1;
+
+template <int Tile>
+struct alignas(256) IndexerBf16Storage {
+  uint16_t tile[Tile];
+  int      hist[256];
+  int      high, low, above_high, above_low, quota, written, seen_equal;
+  int      above_warp[kWarps], equal_warp[kWarps];
+};
+
+__device__ __forceinline__ uint16_t indexer_bf16_key(uint16_t raw) {
+  raw = raw == 0x8000u ? 0u : raw;
+  return raw ^ ((raw & 0x8000u) ? 0xffffu : 0x8000u);
+}
+
+__device__ __forceinline__ void indexer_bf16_cut(const int* hist, int target, int* cut, int* above) {
+  if (threadIdx.x < 32) {
+    const int lane  = threadIdx.x;
+    int       count = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) count += hist[lane * 8 + j];
+    int suffix = count;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+      const int other = __shfl_down_sync(kMask, suffix, offset);
+      if (lane + offset < 32) suffix += other;
+    }
+    const unsigned owners  = __ballot_sync(kMask, suffix >= target);
+    const int      owner   = 31 - __clz(owners);
+    const int      initial = __shfl_sync(kMask, suffix - count, owner);
+    if (lane == owner) {
+      int acc = initial;
+#pragma unroll
+      for (int j = 7; j >= 0; --j) {
+        const int bin = lane * 8 + j;
+        if (acc + hist[bin] >= target) {
+          *cut   = bin;
+          *above = acc;
+          break;
+        }
+        acc += hist[bin];
+      }
+    }
+  }
+}
+
+template <int Tile>
+__device__ __forceinline__ void indexer_bf16_load(const MUtensorDescriptor& map,
+                                                  IndexerBf16Storage<Tile>& shared,
+                                                  const uint16_t*           input,
+                                                  int64_t                   base,
+                                                  int64_t                   row,
+                                                  int64_t                   begin,
+                                                  int64_t                   length) {
+  if (begin + Tile > length) {
+    for (int i = threadIdx.x; i < Tile; i += kThreads)
+      shared.tile[i] = begin + i < length ? input[base + begin + i] : 0u;
+    __syncthreads();
+    return;
+  }
+  if (threadIdx.x == 0) {
+    mutlass::arch::AsyncTransactionBarrier::init(kIndexerBarrier, 1, 0);
+    __musa_async_add_trans(kIndexerBarrier, Tile * sizeof(uint16_t));
+    IndexerTmeLoad::copy(&map, kIndexerBarrier, shared.tile, static_cast<int>(begin), static_cast<int>(row), Tile, 1);
+    __musa_async_arrive(kIndexerBarrier);
+    mutlass::arch::AsyncTransactionBarrier::wait(kIndexerBarrier, 0);
+  }
+  __syncthreads();
+}
+
+template <int Tile>
+__global__ __launch_bounds__(kThreads) void select_indexer_bf16_tme(__attribute__((grid_constant))
+                                                                    const MUtensorDescriptor map,
+                                                                    const uint16_t* __restrict__ input,
+                                                                    const int32_t* __restrict__ lengths,
+                                                                    float* __restrict__ values,
+                                                                    int32_t* __restrict__ indices,
+                                                                    int64_t cols,
+                                                                    int     k) {
+  constexpr int Items = Tile / kThreads;
+  __shared__ IndexerBf16Storage<Tile> s;
+  const int                           tid = threadIdx.x, lane = tid & 31, warp = tid / kWarp;
+  const int64_t                       row = blockIdx.x, base = row * cols;
+  const int64_t                       raw_length = lengths ? static_cast<int64_t>(lengths[row]) : cols;
+  const int64_t                       length     = raw_length < 0 ? 0 : (raw_length > cols ? cols : raw_length);
+  if (length <= k) {
+    for (int i = tid; i < k; i += kThreads) {
+      if (indices) indices[row * k + i] = i < length ? i : -1;
+      if (values)
+        values[row * k + i] = i < length ? __uint_as_float(static_cast<uint32_t>(input[base + i]) << 16) : -INFINITY;
+    }
+    return;
+  }
+  mutlass::arch::allocate_async_barriers(1);
+  s.hist[tid] = 0;
+  __syncthreads();
+  for (int64_t begin = 0; begin < length; begin += Tile) {
+    indexer_bf16_load(map, s, input, base, row, begin, length);
+#pragma unroll
+    for (int group = 0; group < Items; group += 4) {
+      uint16_t raw[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) raw[j] = s.tile[tid + (group + j) * kThreads];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        if (begin + tid + (group + j) * kThreads < length) atomicAdd(&s.hist[indexer_bf16_key(raw[j]) >> 8], 1);
+      }
+    }
+    __syncthreads();
+  }
+  indexer_bf16_cut(s.hist, k, &s.high, &s.above_high);
+  __syncthreads();
+  s.hist[tid] = 0;
+  __syncthreads();
+  for (int64_t begin = 0; begin < length; begin += Tile) {
+    indexer_bf16_load(map, s, input, base, row, begin, length);
+#pragma unroll
+    for (int group = 0; group < Items; group += 4) {
+      uint16_t raw[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) raw[j] = s.tile[tid + (group + j) * kThreads];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const uint16_t key = indexer_bf16_key(raw[j]);
+        if (begin + tid + (group + j) * kThreads < length && (key >> 8) == s.high) atomicAdd(&s.hist[key & 255u], 1);
+      }
+    }
+    __syncthreads();
+  }
+  indexer_bf16_cut(s.hist, k - s.above_high, &s.low, &s.above_low);
+  __syncthreads();
+  const uint16_t cutoff = static_cast<uint16_t>((s.high << 8) | s.low);
+  if (s.hist[s.low] == length) {
+    for (int i = tid; i < k; i += kThreads) {
+      if (indices) indices[row * k + i] = i;
+      if (values) values[row * k + i] = __uint_as_float(static_cast<uint32_t>(input[base + i]) << 16);
+    }
+    return;
+  }
+  if (tid == 0) {
+    s.quota      = k - s.above_high - s.above_low;
+    s.written    = 0;
+    s.seen_equal = 0;
+  }
+  __syncthreads();
+  const unsigned lower = (1u << lane) - 1u;
+  // Shared rereads keep the full tile out of the live register set across
+  // barriers. Warp intervals and tile order establish exact column tie order.
+  const volatile uint16_t* tile = s.tile;
+  for (int64_t begin = 0; begin < length; begin += Tile) {
+    indexer_bf16_load(map, s, input, base, row, begin, length);
+    int count_above = 0, count_equal = 0;
+#pragma unroll
+    for (int i = 0; i < Items; ++i) {
+      const int      pos = warp * (kWarp * Items) + lane + i * kWarp;
+      const uint16_t key = indexer_bf16_key(tile[pos]);
+      count_above += begin + pos < length && key > cutoff;
+      count_equal += begin + pos < length && key == cutoff;
+    }
+#pragma unroll
+    for (int offset = 16; offset; offset >>= 1) {
+      count_above += __shfl_down_sync(kMask, count_above, offset);
+      count_equal += __shfl_down_sync(kMask, count_equal, offset);
+    }
+    if (lane == 0) {
+      s.above_warp[warp] = count_above;
+      s.equal_warp[warp] = count_equal;
+    }
+    __syncthreads();
+    const int available   = s.quota - s.seen_equal;
+    int       prior_equal = 0, output_begin = s.written;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+      if (w < warp) {
+        const int left = available > prior_equal ? available - prior_equal : 0;
+        output_begin += s.above_warp[w] + (s.equal_warp[w] < left ? s.equal_warp[w] : left);
+        prior_equal += s.equal_warp[w];
+      }
+    }
+    const int warp_quota    = available > prior_equal ? available - prior_equal : 0;
+    int       local_written = 0, local_equal = 0;
+#pragma unroll
+    for (int i = 0; i < Items; ++i) {
+      const int      pos = warp * (kWarp * Items) + lane + i * kWarp;
+      const uint16_t raw = tile[pos], key = indexer_bf16_key(raw);
+      const bool     valid = begin + pos < length;
+      const unsigned equal = __ballot_sync(kMask, valid && key == cutoff);
+      const bool take = valid && (key > cutoff || (key == cutoff && local_equal + __popc(equal & lower) < warp_quota));
+      const unsigned selected = __ballot_sync(kMask, take);
+      if (take) {
+        const int slot = output_begin + local_written + __popc(selected & lower);
+        if (indices) indices[row * k + slot] = static_cast<int32_t>(begin + pos);
+        if (values) values[row * k + slot] = __uint_as_float(static_cast<uint32_t>(raw) << 16);
+      }
+      local_written += __popc(selected);
+      local_equal += __popc(equal);
+    }
+    __syncthreads();
+    if (tid == 0) {
+      int gt = 0, eq = 0;
+#pragma unroll
+      for (int w = 0; w < kWarps; ++w) {
+        gt += s.above_warp[w];
+        eq += s.equal_warp[w];
+      }
+      const int used = eq < available ? eq : available;
+      s.written += gt + used;
+      s.seen_equal += used;
+    }
+    __syncthreads();
+    if (s.written == k) break;
+  }
+}

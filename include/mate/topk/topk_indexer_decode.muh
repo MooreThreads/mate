@@ -1,0 +1,467 @@
+// Exact indices-only selection for small batches with device prefix lengths.
+#pragma once
+
+#include <musa_fp16.h>
+
+#include <cstdint>
+#include <type_traits>
+namespace indexer_decode {
+constexpr unsigned kFullWarp = 0xffffffffu;
+constexpr int      kRadix    = 1024;
+constexpr int      kGroups   = 4;
+constexpr int      kCapacity = 4096;
+constexpr int      kDecodeK  = 512;
+constexpr int      kThreads  = 1024;
+
+template <bool Bf16>
+using Word = std::conditional_t<Bf16, uint16_t, uint32_t>;
+
+template <bool Bf16>
+__device__ __forceinline__ bool is_nan(unsigned raw) {
+  constexpr unsigned sign = Bf16 ? 0x8000u : 0x80000000u;
+  constexpr unsigned inf  = Bf16 ? 0x7f80u : 0x7f800000u;
+  return (raw & (sign - 1)) > inf;
+}
+
+template <bool Bf16>
+__device__ __forceinline__ unsigned ordered(unsigned raw) {
+  constexpr unsigned sign = Bf16 ? 0x8000u : 0x80000000u;
+  constexpr unsigned mask = Bf16 ? 0xffffu : 0xffffffffu;
+  // Give NaNs a single key below -inf to keep all radix passes consistent.
+  if (is_nan<Bf16>(raw)) return 0;
+  raw = raw == sign ? 0 : raw;
+  return raw ^ ((raw & sign) ? mask : sign);
+}
+
+template <bool Bf16, int Threads, typename Visit>
+__device__ __forceinline__ void scan(const Word<Bf16>* data, int size, Visit visit) {
+  constexpr int pack = 16 / sizeof(Word<Bf16>);
+  const int     tid  = threadIdx.x;
+  const int     head = min(size, static_cast<int>((-reinterpret_cast<uintptr_t>(data) & 15u) / sizeof(Word<Bf16>)));
+  if (tid < head) visit(data[tid], tid);
+  const int packets = (size - head) / pack;
+  for (int idx = tid; idx < packets; idx += Threads) {
+    const int      col     = head + idx * pack;
+    const uint4    chunk   = *reinterpret_cast<const uint4*>(data + col);
+    const uint32_t words[] = {chunk.x, chunk.y, chunk.z, chunk.w};
+#pragma unroll
+    for (int j = 0; j < pack; ++j) {
+      if constexpr (Bf16)
+        visit(static_cast<uint16_t>(words[j / 2] >> (16 * (j & 1))), col + j);
+      else
+        visit(words[j], col + j);
+    }
+  }
+  const int tail = head + packets * pack + tid;
+  if (tail < size) visit(data[tail], tail);
+}
+
+__device__ __forceinline__ void reduce_range(unsigned lo, unsigned hi, unsigned* dst_lo, unsigned* dst_hi) {
+#pragma unroll
+  for (int d = 16; d; d >>= 1) {
+    lo = min(lo, __shfl_down_sync(kFullWarp, lo, d));
+    hi = max(hi, __shfl_down_sync(kFullWarp, hi, d));
+  }
+  if ((threadIdx.x & 31) == 0) {
+    atomicMin(dst_lo, lo);
+    atomicMax(dst_hi, hi);
+  }
+}
+
+struct RunLengthBin {
+  int*     histogram;
+  unsigned previous = kRadix;
+  int      count    = 0;
+
+  __device__ __forceinline__ void add(unsigned bin) {
+    if (bin != previous) {
+      flush();
+      previous = bin;
+      count    = 0;
+    }
+    ++count;
+  }
+  __device__ __forceinline__ void flush() const {
+    if (count) atomicAdd(histogram + previous, count);
+  }
+};
+
+struct Cut {
+  unsigned digit;
+  int      count;
+  int      above;
+};
+
+__device__ __forceinline__ int warp_suffix(int sum, int lane) {
+#pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    const int other = __shfl_down_sync(kFullWarp, sum, d);
+    if (lane + d < 32) sum += other;
+  }
+  return sum;
+}
+
+template <int Threads>
+__device__ __forceinline__ void find_cut(const int (&hist)[kGroups][kRadix + 32], int wanted, int* warps, Cut* cut) {
+  constexpr int bins_per_lane = kRadix / Threads;
+  const int     tid           = threadIdx.x;
+  const int     lane = tid & 31, warp        = tid >> 5;
+  int           counts[bins_per_lane], total = 0;
+#pragma unroll
+  for (int i = 0; i < bins_per_lane; ++i) {
+    int sum = 0;
+#pragma unroll
+    for (int g = 0; g < kGroups; ++g) sum += hist[g][tid * bins_per_lane + i];
+    counts[i] = sum;
+    total += sum;
+  }
+  const int suffix = warp_suffix(total, lane);
+  if (lane == 0) warps[warp] = suffix;
+  __syncthreads_lm();
+  if (warp == 0) {
+    const int inter = warp_suffix(lane < Threads / 32 ? warps[lane] : 0, lane);
+    if (lane < Threads / 32) warps[lane] = inter;
+  }
+  __syncthreads_lm();
+  int above = suffix - total + (warp + 1 < Threads / 32 ? warps[warp + 1] : 0);
+  if (above < wanted && above + total >= wanted) {
+#pragma unroll
+    for (int i = bins_per_lane - 1; i >= 0; --i) {
+      if (above + counts[i] >= wanted) {
+        *cut = {static_cast<unsigned>(tid * bins_per_lane + i), counts[i], above};
+        break;
+      }
+      above += counts[i];
+    }
+  }
+  __syncthreads_lm();
+}
+
+template <int Threads>
+__device__ __forceinline__ void clear_hist(int (&hist)[kGroups][kRadix + 32]) {
+  for (int i = threadIdx.x; i < kGroups * kRadix; i += Threads) hist[i / kRadix][i % kRadix] = 0;
+}
+
+template <bool Bf16, int Threads, int Items>
+__device__ __forceinline__ void emit_ties(
+    const Word<Bf16>* data, int size, unsigned cutoff, int count, int* warps, int32_t* out) {
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid & 31;
+  static_assert(Items <= Threads / 32);
+  constexpr int WarpCount = Threads / 32;
+  int           emitted   = 0;
+  for (int base = 0; base < size && emitted < count; base += Threads * Items) {
+    unsigned masks[Items];
+#pragma unroll
+    for (int i = 0; i < Items; ++i) {
+      const int  col   = base + tid + i * Threads;
+      const bool equal = col < size && ordered<Bf16>(data[col]) == cutoff;
+      masks[i]         = __ballot_sync(kFullWarp, equal);
+      if (lane == 0) warps[i * WarpCount + warp] = __popc(masks[i]);
+    }
+    __syncthreads_lm();
+    if (warp < Items) {
+      const int n   = lane < WarpCount ? warps[warp * WarpCount + lane] : 0;
+      const int sum = warp_suffix(n, lane);
+      if (lane < WarpCount) warps[warp * WarpCount + lane] = sum;
+    }
+    __syncthreads_lm();
+    int prior = emitted;
+#pragma unroll
+    for (int i = 0; i < Items; ++i) {
+      const int total = warps[i * WarpCount];
+      const int rank  = prior + total - warps[i * WarpCount + warp] + __popc(masks[i] & ((1u << lane) - 1u));
+      if ((masks[i] & (1u << lane)) && rank < count) out[rank] = base + tid + i * Threads;
+      prior += total;
+    }
+    emitted = prior;
+    __syncthreads_lm();
+  }
+}
+
+template <bool Bf16, int Threads = kThreads>
+__global__ __launch_bounds__(Threads) void select(const Word<Bf16>* input,
+                                                  int64_t           stride,
+                                                  const int32_t*    lengths,
+                                                  int32_t*          indices,
+                                                  int               cols,
+                                                  int32_t           fill,
+                                                  bool              compat) {
+  constexpr unsigned key_max = Bf16 ? 0xffffu : 0xffffffffu;
+  const int          tid = threadIdx.x, lane = tid & 31, warp = tid / 32, row = blockIdx.x;
+  const int          size = max(0, min(cols, lengths ? lengths[row] : cols));
+  const auto*        data = input + row * stride;
+  auto*              out  = indices + static_cast<int64_t>(row) * kDecodeK;
+  if (size <= kDecodeK) {
+    if (tid < kDecodeK) out[tid] = tid < size ? tid : fill;
+    return;
+  }
+
+  __shared__ int      hist[kGroups][kRadix + 32];
+  __shared__ uint2    candidates[kCapacity];
+  __shared__ unsigned shared_min, shared_max;
+  __shared__ int      warps[(Bf16 ? 8 : 1) * Threads / 32], cursor, nanflag, tie_count, samples_equal, emitted_above;
+  __shared__ Cut      cut;
+  if (tid == 0) {
+    shared_min    = key_max;
+    shared_max    = 0;
+    cursor        = 0;
+    nanflag       = 0;
+    tie_count     = 0;
+    samples_equal = 0;
+    emitted_above = 0;
+  }
+  __syncthreads_lm();
+
+  const unsigned sampled_raw = data[static_cast<int64_t>(tid) * size / Threads];
+  const unsigned sample      = ordered<Bf16>(sampled_raw);
+  const unsigned probe0      = ordered<Bf16>(data[0]);
+  const unsigned probe1      = ordered<Bf16>(data[size / 2]);
+  const unsigned probe       = probe0 == probe1 ? probe0 : ordered<Bf16>(data[size / 4]);
+  if (tid < 128) {
+    const unsigned probe_sample = ordered<Bf16>(data[static_cast<int64_t>(tid) * size / 128]);
+    const unsigned mask         = __ballot_sync(kFullWarp, probe_sample == probe);
+    if (lane == 0) atomicAdd(&samples_equal, __popc(mask));
+  }
+  reduce_range(sample, sample, &shared_min, &shared_max);
+  clear_hist<Threads>(hist);
+  __syncthreads_lm();
+  // Verify a likely tie cutoff over the entire prefix before emitting ties.
+  if (samples_equal >= 112) {
+    int  ties = 0;
+    bool nan  = false;
+    scan<Bf16, Threads>(data, size, [&](unsigned raw, int col) {
+      const unsigned key = ordered<Bf16>(raw);
+      ties += key == probe;
+      if (compat) nan |= is_nan<Bf16>(raw);
+      if (key > probe) {
+        const int slot = atomicAdd(&cursor, 1);
+        if (slot < kDecodeK) candidates[slot].y = col;
+      }
+    });
+#pragma unroll
+    for (int d = 16; d; d >>= 1) ties += __shfl_down_sync(kFullWarp, ties, d);
+    if (lane == 0) atomicAdd(&tie_count, ties);
+    if (compat && nan) atomicExch(&nanflag, 1);
+    __syncthreads_lm();
+    if (compat && nanflag) {
+      if (tid < kDecodeK) out[tid] = tid == 0 ? 0x3f3f3f3f : fill;
+      return;
+    }
+    const int better = cursor;
+    if (better <= kDecodeK && tie_count >= kDecodeK - better) {
+      if (tie_count == size) {
+        if (tid < kDecodeK) out[tid] = tid;
+      } else {
+        if (tid < better) out[tid] = candidates[tid].y;
+        if (better < kDecodeK) {
+          emit_ties<Bf16, Threads, 1>(data, size, probe, kDecodeK - better, warps, out + better);
+        }
+      }
+      return;
+    }
+    __syncthreads_lm();
+    if (tid == 0) cursor = 0;
+    __syncthreads_lm();
+  }
+  const unsigned anchor = shared_min;
+  const unsigned span   = shared_max - anchor;
+  const int      shift  = max(0, 32 - __clz(span) - 10);
+  // Use a relative key window when the sample is narrow. Otherwise a
+  // monotone projection spreads ordinary scores across the coarse bins.
+  const bool narrow = span <= 0x100000u;
+  auto       bin_of = [&](unsigned raw, unsigned key) {
+    if (narrow) return min(static_cast<unsigned>(kRadix - 1), key > anchor ? (key - anchor) >> shift : 0);
+    if constexpr (Bf16) return key >> 6;
+    const unsigned half      = __half_as_ushort(__float2half_rn(__uint_as_float(raw)));
+    const unsigned canonical = half == 0x8000u ? 0u : half;
+    return (key == 0 ? 0u : canonical ^ ((canonical & 0x8000u) ? 0xffffu : 0x8000u)) >> 6;
+  };
+  int*       local_hist = hist[(tid >> 5) % kGroups];
+  int        wanted     = kDecodeK;
+  int        count      = 0;
+  unsigned   digit = 0, bottom = 0, top = key_max;
+  int        coarse_above = 0;
+  int* const emission     = &emitted_above;
+  bool       compact      = false;
+  if (size >= 8192 && (Bf16 || span > 1024)) {
+    atomicAdd(local_hist + bin_of(sampled_raw, sample), 1);
+    __syncthreads_lm();
+    // Narrow the sample quota for signed BF16 rows to limit coarse-bucket
+    // overflow. A full scan verifies that the retained set still covers K.
+    const int sample_quota = Bf16 && anchor < 0x8000u ? 3 * kDecodeK / 2 : 2 * kDecodeK;
+    find_cut<Threads>(hist, max(2, (sample_quota * Threads + size - 1) / size), warps, &cut);
+    const unsigned sample_cut     = cut.digit;
+    unsigned       sample_key_cut = 0;
+    if constexpr (Bf16) {
+      // The low BF16 bits are cheap to recover in the sampled boundary
+      // bucket. This avoids admitting a large exponent-range bucket.
+      if (tid == 0) shared_min = key_max;
+      __syncthreads_lm();
+      const unsigned key = bin_of(sampled_raw, sample) == sample_cut ? sample : key_max;
+      reduce_range(key, 0, &shared_min, &shared_max);
+      __syncthreads_lm();
+      sample_key_cut = shared_min;
+      __syncthreads_lm();
+    }
+    if (tid == 0) {
+      shared_min = key_max;
+      shared_max = 0;
+    }
+    __syncthreads_lm();
+    unsigned lo = key_max, hi = 0;
+    bool     saw_nan = false;
+    scan<Bf16, Threads>(data, size, [&](unsigned raw, int col) {
+      if (compat) saw_nan |= is_nan<Bf16>(raw);
+      const unsigned key = ordered<Bf16>(raw);
+      if constexpr (Bf16) {
+        if (key < sample_key_cut) return;
+      } else {
+        if (bin_of(raw, key) < sample_cut) return;
+      }
+      const int pos = atomicAdd(&cursor, 1);
+      if (pos < kCapacity) candidates[pos] = make_uint2(key, col);
+      lo = min(lo, key);
+      hi = max(hi, key);
+    });
+    reduce_range(lo, hi, &shared_min, &shared_max);
+    if (compat && saw_nan) atomicExch(&nanflag, 1);
+    __syncthreads_lm();
+    if (compat && nanflag) {
+      if (tid < kDecodeK) out[tid] = tid == 0 ? 0x3f3f3f3f : fill;
+      return;
+    }
+    count   = cursor;
+    compact = count >= kDecodeK && count <= kCapacity;
+    if (compact) {
+      bottom = shared_min;
+      top    = shared_max;
+    } else {
+      __syncthreads_lm();
+      if (tid == 0) cursor = 0;
+      clear_hist<Threads>(hist);
+      __syncthreads_lm();
+    }
+  }
+  if (!compact) {
+    bool has_nan = false;
+    scan<Bf16, Threads>(data, size, [&](unsigned raw, int) {
+      if (compat) has_nan |= is_nan<Bf16>(raw);
+      const unsigned key = ordered<Bf16>(raw);
+      atomicAdd(local_hist + bin_of(raw, key), 1);
+    });
+    if (compat && has_nan) atomicExch(&nanflag, 1);
+    __syncthreads_lm();
+    if (compat && nanflag) {
+      if (tid < kDecodeK) out[tid] = tid == 0 ? 0x3f3f3f3f : fill;
+      return;
+    }
+
+    find_cut<Threads>(hist, kDecodeK, warps, &cut);
+    wanted       = kDecodeK - cut.above;
+    count        = cut.count;
+    digit        = cut.digit;
+    compact      = count <= kCapacity;
+    coarse_above = cut.above;
+    {
+      if (tid == 0) {
+        shared_min = key_max;
+        shared_max = 0;
+      }
+      __syncthreads_lm();
+      unsigned lo = key_max, hi = 0;
+      scan<Bf16, Threads>(data, size, [&](unsigned raw, int col) {
+        const unsigned key = ordered<Bf16>(raw);
+        const unsigned bin = bin_of(raw, key);
+        if (bin > digit) out[atomicAdd(emission, 1)] = col;
+        if (bin != digit) return;
+        lo = min(lo, key);
+        hi = max(hi, key);
+        if (compact) candidates[atomicAdd(&cursor, 1)] = make_uint2(key, col);
+      });
+      reduce_range(lo, hi, &shared_min, &shared_max);
+      __syncthreads_lm();
+      bottom = shared_min;
+      top    = shared_max;
+    }
+  }
+
+  // Refine only the surviving key interval. A dense interval uses a full
+  // prefix rescan, with the same exact cutoff computation.
+  while (bottom != top) {
+    clear_hist<Threads>(hist);
+    __syncthreads_lm();
+    const int    shift = max(0, 32 - __clz(top - bottom) - 10);
+    RunLengthBin fine{local_hist};
+    auto         add = [&](unsigned key) {
+      if (key >= bottom && key <= top) fine.add((key - bottom) >> shift);
+    };
+    if (compact) {
+      const int stored = cursor;
+      for (int i = tid; i < stored; i += Threads) add(candidates[i].x);
+    } else {
+      scan<Bf16, Threads>(data, size, [&](unsigned raw, int) { add(ordered<Bf16>(raw)); });
+    }
+    fine.flush();
+    __syncthreads_lm();
+    find_cut<Threads>(hist, wanted, warps, &cut);
+    wanted -= cut.above;
+    bottom += cut.digit << shift;
+    top   = static_cast<unsigned>(min(static_cast<uint64_t>(top), static_cast<uint64_t>(bottom) + ((1u << shift) - 1)));
+    count = cut.count;
+  }
+  if (count == size && wanted == kDecodeK) {
+    if (tid < kDecodeK) out[tid] = tid;
+    return;
+  }
+  const bool all_ties_selected = count == wanted;
+  const int  first_tie         = kDecodeK - wanted;
+  if constexpr (Bf16) {
+    // Larger reversed column keys correspond to smaller input column IDs.
+    if (compact) {
+      unsigned tie_cut = 0;
+      if (!all_ties_selected) {
+        int quota = wanted;
+        for (int shift = 8; shift >= 0; shift -= 8) {
+          clear_hist<Threads>(hist);
+          __syncthreads_lm();
+          for (int i = tid; i < cursor; i += Threads) {
+            const uint2    candidate = candidates[i];
+            const unsigned rev       = static_cast<unsigned>(size - 1) - candidate.y;
+            if (candidate.x == bottom && (shift || (rev >> 8) == (tie_cut >> 8))) {
+              atomicAdd(local_hist + ((rev >> shift) & (shift ? kRadix - 1 : 255)), 1);
+            }
+          }
+          __syncthreads_lm();
+          find_cut<Threads>(hist, quota, warps, &cut);
+          quota -= cut.above;
+          tie_cut |= cut.digit << shift;
+        }
+      }
+      for (int i = tid; i < cursor; i += Threads) {
+        const uint2 value = candidates[i];
+        if (value.x > bottom || (value.x == bottom && (all_ties_selected || size - 1 - value.y >= tie_cut))) {
+          out[atomicAdd(emission, 1)] = value.y;
+        }
+      }
+      return;
+    }
+  }
+  if (compact) {
+    for (int i = tid; i < cursor; i += Threads) {
+      const uint2 value = candidates[i];
+      if (value.x > bottom || (all_ties_selected && value.x == bottom)) {
+        out[atomicAdd(emission, 1)] = value.y;
+      }
+    }
+  } else if (coarse_above < first_tie || all_ties_selected) {
+    scan<Bf16, Threads>(data, size, [&](unsigned raw, int col) {
+      const unsigned key = ordered<Bf16>(raw);
+      if ((key > bottom || (all_ties_selected && key == bottom)) && bin_of(raw, key) == digit) {
+        out[atomicAdd(emission, 1)] = col;
+      }
+    });
+  }
+  if (all_ties_selected) return;
+  emit_ties<Bf16, Threads, Bf16 ? 8 : 1>(data, size, bottom, wanted, warps, out + first_tie);
+}
+}  // namespace indexer_decode

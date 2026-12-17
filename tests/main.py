@@ -125,6 +125,15 @@ TEST_CATALOG.register(
 )
 
 TEST_CATALOG.register(
+    "mate.ops.moe.gating.mega_gate",
+    interfaces=(
+        "mate/mega_gate_interface.py",
+        "mate/testing/mega_gate.py",
+    ),
+    tests=("tests/test_mega_gate.py",),
+)
+
+TEST_CATALOG.register(
     "mate.ops.moe.gating.moe_fused_gate",
     interfaces=("mate/moe_fused_gate.py",),
     tests=("tests/test_fused_moe_gate.py",),
@@ -138,8 +147,18 @@ TEST_CATALOG.register(
         "mate/jit/mega_moe_prefill.py",
     ),
     tests=(
+        "tests/test_mega_moe_api.py",
         "tests/test_mega_moe_decode.py",
         "tests/test_mega_moe_prefill.py",
+    ),
+)
+
+TEST_CATALOG.register(
+    "mate.topk",
+    interfaces=("mate/topk_interface.py",),
+    tests=(
+        "tests/test_topk.py",
+        "tests/test_topk_dispatch.py",
     ),
 )
 
@@ -152,7 +171,10 @@ TEST_CATALOG.register(
 TEST_CATALOG.register(
     "mate.ops.hyper_connect",
     interfaces=("mate/hyperconnection.py",),
-    tests=("tests/test_hyperconnection.py",),
+    tests=(
+        "tests/test_hyperconnection.py",
+        "tests/test_mega_mhc.py",
+    ),
 )
 
 

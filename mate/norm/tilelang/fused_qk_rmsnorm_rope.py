@@ -185,7 +185,9 @@ def tilelang_fused_qk_rmsnorm_rope(
 
         if is_qk_norm:
             row_sum_reduce(sum_sq, warp_sum_sq_shared, 0, warp_lane, head_idx)
-            sum_sq[0] = warp_sum_sq_shared[0, 0]
+            # The warp shuffle already leaves the full sum in every lane.
+            if reduce_warps_per_block > 1:
+                sum_sq[0] = warp_sum_sq_shared[0, 0]
             inv_rms[0] = T.rsqrt(
                 sum_sq[0] / T.cast(num_heads_this * head_dim, T.float32) + eps
             )

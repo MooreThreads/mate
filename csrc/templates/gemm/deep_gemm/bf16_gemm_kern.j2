@@ -29,10 +29,12 @@ void {{ func_name }}(
   using TileShape                      = Shape<Int<{{ tile_m }}>, Int<{{ tile_n }}>, Int<{{ tile_k }}>>;
   constexpr uint32_t kStages           = {{ stages }};
   constexpr uint32_t kNumMmaWarpSquads = {{ num_mma_warp_squads }};
+  constexpr bool     kBMajorN          = {{ b_major_n }};
 
   constexpr bool kIsNormal = kType == mate::deep_gemm::GemmType::Normal;
   constexpr bool kIsBatched = kType == mate::deep_gemm::GemmType::Batched;
   constexpr bool kIsMasked = kType == mate::deep_gemm::GemmType::MGroupedMasked;
+  constexpr bool kIsPerTokenGrouped = kType == mate::deep_gemm::GemmType::MGroupedContiguous;
   constexpr bool kIsGroupedContiguous =
       kType == mate::deep_gemm::GemmType::MGroupedContiguous ||
       kType == mate::deep_gemm::GemmType::MGroupedContiguousWithPsumLayout;
@@ -44,6 +46,7 @@ void {{ func_name }}(
   constexpr int kRankA = kGroupA ? 3 : 2;
   constexpr int kRankB = kGroupB ? 3 : 2;
   constexpr int kRankD = kGroupD ? 3 : 2;
+  static_assert(!kBMajorN || kIsPerTokenGrouped, "N-major B requires M-grouped contiguous GEMM");
 
   CHECK_MUSA(a);
   CHECK_MUSA(b);
@@ -89,11 +92,17 @@ void {{ func_name }}(
   }();
   const int64_t M = kGroupA ? a.size(1) : a.size(0);
   const int64_t K = kGroupA ? a.size(2) : a.size(1);
-  const int64_t N = kGroupB ? b.size(1) : b.size(0);
+  const int64_t N = kGroupB ? (kBMajorN ? b.size(2) : b.size(1)) : b.size(0);
 
   if constexpr (kGroupB) {
     TVM_FFI_ICHECK(b.size(0) == G) << "b.shape[0] must match logical group count";
-    TVM_FFI_ICHECK(b.size(2) == K) << "b.shape[2] must match logical K";
+    if constexpr (kBMajorN) {
+      TVM_FFI_ICHECK(b.size(1) == K) << "b.shape[1] must match logical K";
+      TVM_FFI_ICHECK(b.stride(2) == 1 && b.stride(1) == N && b.stride(0) == K * N)
+          << "N-major b must be contiguous [G, K, N]";
+    } else {
+      TVM_FFI_ICHECK(b.size(2) == K) << "b.shape[2] must match logical K";
+    }
   } else {
     TVM_FFI_ICHECK(b.size(1) == K) << "b.shape[1] must match logical K";
   }
@@ -126,9 +135,14 @@ void {{ func_name }}(
 
   auto stride_b = [&]() {
     if constexpr (kGroupB) {
-      return make_stride(b.stride(1), _1{}, b.stride(0));
+      if constexpr (kBMajorN) {
+        return make_stride(_1{}, b.stride(1), b.stride(0));
+      } else {
+        return make_stride(b.stride(1), _1{}, b.stride(0));
+      }
+    } else {
+      return make_stride(b.stride(0), _1{}, N * K);
     }
-    return make_stride(b.stride(0), _1{}, N * K);
   }();
 
   auto stride_d = [&]() {

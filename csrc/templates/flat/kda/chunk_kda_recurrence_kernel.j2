@@ -60,22 +60,10 @@ using Components = typename Kernel::Components;
 using Workspace = typename Components::Workspace;
 
 static constexpr int kHeadDim = Kernel::CollectiveRecurrence::kHeadDim;
-// MP32 gives each CTA one 64-column value slice, with separate state and output
-// consumer squads.
-// MP31 retains separate output and state squads.
-{% if arch_tag == "mutlass::arch::Mp32" %}
-static_assert(Kernel::CollectiveRecurrence::NumProducerSquads == 1 &&
-                  Kernel::CollectiveRecurrence::NumStateSquads == 1 &&
-                  Kernel::CollectiveRecurrence::NumOutputSquads == 1 &&
-                  Kernel::MaxThreadsPerBlock == 384 &&
-                  Components::kRecurrenceValueTile == 64,
-              "MP32 KDA K2 requires producer, state, and output squads for a 64-column slice");
-{% else %}
 static_assert(Kernel::CollectiveRecurrence::NumProducerSquads == 1 &&
                   Kernel::CollectiveRecurrence::NumStateSquads >= 1 &&
                   Kernel::CollectiveRecurrence::NumOutputSquads == 1,
               "MP31 KDA K2 requires 1 producer, state, and output squads");
-{% endif %}
 // The input rings are driven by explicit named barriers rather than a pipeline,
 // so the depth is a free choice and one stage is what the recurrence runs.
 static_assert(Kernel::CollectiveRecurrence::TmeStages >= 1,

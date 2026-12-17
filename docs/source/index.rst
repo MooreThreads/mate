@@ -79,6 +79,7 @@ comprehensive logging, and environment inspection tools.
    QSA <api/qsa>
    GEMM <api/gemm>
    Mega MoE <api/mega_moe>
+   MegaGate <api/mega_gate>
    HyperConnection <api/hyperconnection>
    KDA <api/kda>
    MSA <api/msa>

@@ -24,9 +24,9 @@ def _make_qsa_copy_vector_macro(page_size=0, robust=False):
         # bounds hold for every lane. Tell the compiler instead of emitting a
         # per-token branch: MTCC 5.3 requires each cross-BB commit to stay in
         # the same basic block as its async-copy producers.
-        capacity = src.shape[0] * page_size if page_size else src.shape[0]
+        capacity = T.int64(src.shape[0]) * page_size if page_size else src.shape[0]
         T.assume(physical_token >= 0)
-        T.assume(physical_token < capacity)
+        T.assume(T.int64(physical_token) < capacity)
         # TODO: Use native T.copy once TileLang preserves async16 vectorization
         # for dynamic-stride/swizzled gathers, including robust source bounds.
         T.call_extern(
@@ -67,7 +67,7 @@ def _make_qsa_load_v_macro(
             else T.if_then_else(physical_local[r] >= 0, physical_local[r], 0)
         )
         if direct_async_gather:
-            T.assume((physical >= 0) & (physical < capacity))
+            T.assume((physical >= 0) & (T.int64(physical) < capacity))
         copy_vector(v, dst, physical, head, token_offset, u * 64 + tx * 8, descriptor)
 
     @T.macro
@@ -110,7 +110,7 @@ def _make_qsa_load_k_macro(
         robust,
         descriptor,
     ):
-        capacity = k.shape[0] * page_size if page_size else k.shape[0]
+        capacity = T.int64(k.shape[0]) * page_size if page_size else k.shape[0]
         if structured:
             full = tile < 2051 // block_n if assume_full_blocks else False
             low = T.if_then_else(
@@ -131,12 +131,12 @@ def _make_qsa_load_k_macro(
                     selected[row, T.min(slot, selected.shape[1] - 1)],
                     -1,
                 )
-                valid = (token >= 0) & (token < capacity)
+                valid = (token >= 0) & (T.int64(token) < capacity)
             physical[r] = T.if_then_else(valid, token, 0 if predecode else -1)
             mask[token_offset] = T.if_then_else(valid, token, -1)
             safe = physical[r] if predecode else T.max(physical[r], 0)
             if direct:
-                T.assume((safe >= 0) & (safe < capacity))
+                T.assume((safe >= 0) & (T.int64(safe) < capacity))
             for u in T.unroll(4):
                 copy_vector(k, dst, safe, head, token_offset, u * 64 + tx * 8, robust)
 
@@ -779,7 +779,7 @@ def _qsa_core_paged_prefill_kernel(
         else (physical_tokens, kv_heads, q_dim)
     )
     if kv_page_size:
-        physical_tokens = kv_shape[0] * kv_page_size
+        physical_tokens = T.int64(kv_shape[0]) * kv_page_size
     io_heads = gqa_group_size * kv_heads
     total_threads, num_stages = 384, 2
     qk_threads = pv_threads = 128
@@ -1850,7 +1850,7 @@ def _qsa_prefill_metadata_kernel(
         ):
             with T.Kernel(rows, threads=threads) as row:
                 tx = T.get_thread_binding(0)
-                row_meta = T.alloc_shared((2,), T.int32)
+                row_meta = T.alloc_shared((3 if compact_tail else 2,), T.int32)
                 descriptor = T.alloc_local((1,), T.int32)
                 visible = T.alloc_local((1,), T.int32)
                 tail_len = T.alloc_local((1,), T.int32)
@@ -1859,6 +1859,8 @@ def _qsa_prefill_metadata_kernel(
                 if tx == 0:
                     row_meta[0] = token_to_req[row]
                     row_meta[1] = 0
+                    if compact_tail:
+                        row_meta[2] = num_blocks
                     if row_meta[0] >= 0 and row_meta[0] < requests:
                         row_meta[1] = T.max(
                             T.min(
@@ -1870,6 +1872,13 @@ def _qsa_prefill_metadata_kernel(
                 T.sync_threads()
                 visible[0] = row_meta[1]
                 tail_len[0] = visible[0] % 4
+                if compact_tail:
+                    for slot in T.Parallel(num_blocks):
+                        if block_indices[row, slot] < 0 and (
+                            slot == 0 or block_indices[row, T.max(slot - 1, 0)] >= 0
+                        ):
+                            row_meta[2] = slot
+                    T.sync_threads()
                 if sort_physical:
                     for slot in T.Parallel(512):
                         decode_descriptor(
@@ -1900,9 +1909,7 @@ def _qsa_prefill_metadata_kernel(
                                         sort_values[slot] = right
                                         sort_values[partner] = left
                             T.sync_threads()
-                tail_slot = (
-                    T.min(visible[0] // 4, num_blocks) if compact_tail else num_blocks
-                )
+                tail_slot = row_meta[2] if compact_tail else num_blocks
                 for slot in T.Parallel(descriptor_groups):
                     if not structured_microblocks:
                         decode_descriptor(

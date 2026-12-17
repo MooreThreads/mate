@@ -8,7 +8,6 @@ namespace mate::flat::kda {
 
 using KdaNamedBarrier = uint32_t;
 
-// The MP32 prepare kernel's barrier map.
 enum class PrepareBarrier : KdaNamedBarrier {
   // Reserved from the pre-fold warp-pair protocol.
   InverseSmemReady = 0,
@@ -31,9 +30,6 @@ enum class PrepareBarrier : KdaNamedBarrier {
   NumBarriers,
 };
 
-// The explicit recurrence barrier map, currently used by MP32. MP31 owns
-// its MUTLASS multibar pipeline layout in the recurrence collective.
-//
 // A staged ring owns a full and an empty barrier of `TmeStages` ids each, and an
 // unused barrier keeps its id reserved, so that an id never moves with a feature
 // or an architecture.  Weights are in the collectives' init loops, next to the
@@ -164,17 +160,10 @@ MUTLASS_DEVICE static void expect_tx_warp(int id, uint32_t bytes) {
 }
 
 MUTLASS_DEVICE static void wait_warp(int id, int phase) {
-#if defined(__MUSA_ARCH__) && (__MUSA_ARCH__ >= 320)
-  // All lanes wait on the same phase.  The barrier wait itself provides the
-  // ordering, so a lane-0 wait plus a warp rendezvous only adds an avoidable
-  // second synchronization on every ring handoff.
-  named_barrier_wait(id, uint32_t(phase) & 1u);
-#else
   if ((int(threadIdx.x) & 31) == 0) {
     named_barrier_wait(id, uint32_t(phase) & 1u);
   }
   __syncwarp();
-#endif
 }
 
 // A squad-local rendezvous, shared by both consumer roles: every one of the

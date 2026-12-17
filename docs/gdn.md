@@ -89,7 +89,7 @@ No cache-wide packing or copy-back is needed for this layout.
 | Dtype (Q/K/V) | ✅ Supported | `fp16`, `bf16` |
 | Gate Inputs | ✅ Supported | `g` and `beta` are float32 tensors; defaults to all-ones when omitted |
 | Gate Space | ✅ Supported | `is_log_space=True` treats `g` as `log(alpha)`; `is_log_space=False` treats `g` as alpha in `(0, 1]` |
-| Initial State | ✅ Supported | Optional `initial_state` with shape `[batch, head_sab, dim_v, dim_k]` (float32) |
+| Initial State | ✅ Supported | Optional `initial_state` with shape `[batch, head_sab, dim_v, dim_k]` (float32 or bfloat16) |
 | Final State Output | ✅ Supported | `output_final_state=True` returns `(output, final_state)` |
 | Output Heads | ✅ Supported | `head_o = max(num_q_heads, num_v_heads)` |
 | QK L2 Norm Option | ✅ Supported | `use_qk_l2norm_in_kernel=True` normalizes Q and K in place with a standalone TileLang kernel before KKT/prefill |
@@ -136,6 +136,19 @@ For both modes:
 - Contiguous initial and final states retain the dense-state kernel path.
 - Packed pools with dense state blocks specialize the inner strides and bind
   only their independent page strides dynamically.
+
+### Prefill state dtype and checkpoints
+
+Initial and output states support float32 and bfloat16 and must have the same
+dtype when both are supplied. An allocated final state inherits the initial
+state dtype, defaulting to float32 when neither state is supplied.
+
+Set `checkpoint_every_n_tokens` to a positive multiple of 64 to return
+`(output, final_state, checkpoints)`. The default of zero returns the usual
+`(output, final_state)`. Checkpoints have the query dtype and VK layout. Each
+sequence contributes its state before tokens 0, N, 2N, and so on in sequence
+order. With variable lengths, only the first `sum(ceil(seq_len / N))` rows of
+the allocated checkpoint pool contain valid entries.
 
 ### Direct State Pool Prefill
 

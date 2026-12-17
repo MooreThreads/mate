@@ -69,6 +69,7 @@ __device__ __forceinline__ int clamp_num_splits_for_min_n_blocks(int num_n_block
 }
 
 namespace mate::attention::fmha {
+
 // Sort in descending order
 template <typename T>
 struct PrepareSortOp {
@@ -90,6 +91,21 @@ struct PrepareSortOp<int4> {
     return lhs.x > rhs.x;
   }
 };
+
+__device__ __forceinline__ void build_m_block_prefix(int num_batch, int const* counts, int* prefix) {
+  int total = 0;
+  for (int batch = 0; batch < num_batch; ++batch) {
+    prefix[batch] = total;
+    total += counts[batch];
+  }
+  prefix[num_batch] = total;
+}
+
+static __global__ void build_m_block_prefix_kernel(int num_batch, int const* counts, int* prefix) {
+  if (threadIdx.x == 0) {
+    build_m_block_prefix(num_batch, counts, prefix);
+  }
+}
 
 template <int  NumWarps,
           bool Sort,
@@ -127,6 +143,7 @@ __global__ void get_metadata_kernel(int                   seqlen_q_static,
                                     int* const varlen_batch_idx_ptr,
                                     // int* const num_n_blocks_ptr,
                                     int* const num_nheads_in_l2_ptr,
+                                    int* const valid_m_blocks_prefix_ptr,
                                     int        max_kvblocks_in_l2) {
   static constexpr int kNumBatchPerWarp = mutlass::NumThreadsPerWarp - 1;  // Each warp processes 31 batches
   static constexpr int BATCH_PER_THREAD = 1;
@@ -344,6 +361,18 @@ __global__ void get_metadata_kernel(int                   seqlen_q_static,
       }
       num_splits_dynamic_ptr[batch_idx] = num_splits_dynamic;
       num_m_blocks_ptr[batch_idx]       = num_m_blocks;
+    }
+  }
+
+  // Prefix of the compacted work-tile space, consumed by the fwd scheduler: a batch
+  // contributes `num_m_blocks[batch] * num_head * num_splits` slots, so `prefix[b]` is
+  // the number of valid m-blocks before it and `prefix[num_batch]` is the total. The
+  // scheduler walks that space (never an empty tile) and binary searches the prefix.
+  // With multiple CTAs the launch site builds the prefix after all counts are ready.
+  if (gridDim.x == 1) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      build_m_block_prefix(num_batch, num_m_blocks_ptr, valid_m_blocks_prefix_ptr);
     }
   }
 }

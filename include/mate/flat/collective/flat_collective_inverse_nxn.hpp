@@ -23,12 +23,8 @@ using namespace mute;
 //  1. Keeping the working vector in registers is what makes this solve the
 //     register peak of the KDA prepare kernel.  The substitution is sequential,
 //     so a thread would hold Block floats of live state for the whole solve,
-//     read back as float4 while it walks the rows of the matrix.  Measured on
-//     MP32 with the vector in registers: 72 registers per thread, which is
-//     131072 / (256 * 72) = 7 resident CTAs.  In shared memory the same solve
-//     costs one padded row per column (1280 bytes) and lands at 62 registers -
-//     131072 / (256 * 62) = 8 CTAs - without a spilled byte.  MP31 is capped at
-//     six CTAs by shared memory either way, so the tile changes nothing there.
+//     read back as float4 while it walks the rows of the matrix.  MP31 is
+//     capped at six CTAs by shared memory either way.
 //
 //  2. The unrolled loops below are what make the shared-memory form cheap: with
 //    1280 extra bytes free, do NOT let a loop bound depend on col.  "The

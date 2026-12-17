@@ -1,4 +1,4 @@
-from typing import Optional, Tuple, Union
+from typing import Optional
 
 import torch
 
@@ -26,7 +26,11 @@ def chunk_gated_delta_rule(
     output_state: Optional[torch.Tensor] = None,
     state_indices: Optional[torch.Tensor] = None,
     has_initial_state: Optional[torch.Tensor] = None,
-) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    checkpoint_every_n_tokens: int = 0,
+) -> (
+    tuple[torch.Tensor, torch.Tensor | None]
+    | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]
+):
     r"""Chunked Gated Delta Rule (GDN) attention for prefill.
 
     This implements the gated delta rule linear attention mechanism for efficient
@@ -59,7 +63,7 @@ def chunk_gated_delta_rule(
             If not provided, defaults to ``1 / sqrt(head_size)``. Default: ``None``.
         initial_state (Optional[torch.Tensor]):
             Initial KV state of shape ``[num_seqs, num_sab_heads, head_size, head_size]``.
-            Must be float32. If None, starts from zero state. Default: ``None``.
+            Supports float32 and bfloat16. If None, starts from zero state. Default: ``None``.
         output_final_state (bool):
             Whether to output the final state. Default: ``False``.
         cu_seqlens (torch.Tensor):
@@ -76,7 +80,7 @@ def chunk_gated_delta_rule(
             If None, will be allocated automatically. Default: ``None``.
         output_state (Optional[torch.Tensor]):
             Pre-allocated output state tensor of shape
-            ``[num_seqs, num_sab_heads, head_size, head_size]``, float32.
+            ``[num_seqs, num_sab_heads, head_size, head_size]``, float32 or bfloat16 (matching initial_state when supplied).
             May be a non-overlapping strided view with strides independent of
             ``initial_state``; with ``state_indices`` this is an explicit output
             pool and is required when ``output_final_state=True``.
@@ -94,12 +98,14 @@ def chunk_gated_delta_rule(
             slot, but still writes its final state. Requires ``initial_state``.
             Default: ``None``.
 
+        checkpoint_every_n_tokens (int):
+            Save state before tokens 0, N, 2N, ... of each sequence. Zero disables
+            checkpoints. Positive intervals must be multiples of 64.
+
     Returns:
-        Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-            - If ``output_final_state=False``: Returns output tensor of shape
-              ``[total_seq_len, num_o_heads, head_size]``.
-            - If ``output_final_state=True``: Returns tuple of (output, final_state) where
-              final_state has shape ``[num_seqs, num_sab_heads, head_size, head_size]``.
+        Output and optional final state. With checkpoints enabled a third tensor
+        contains checkpoints in sequence order, with q.dtype and VK layout.
+        For varlen input consume only sum(ceil(seq_len / N)) checkpoint rows.
 
     Note:
         - Supports:
@@ -114,6 +120,10 @@ def chunk_gated_delta_rule(
     assert q.dtype != torch.float32, (
         "ChunkGatedDeltaRuleFunction does not support float32. Please use bfloat16 or float16."
     )
+    if checkpoint_every_n_tokens < 0 or checkpoint_every_n_tokens % chunk_size:
+        raise ValueError(
+            "checkpoint_every_n_tokens must be a positive multiple of the chunk size or zero"
+        )
     squeeze_varlen_output = False
 
     if cu_seqlens is not None:
@@ -186,7 +196,7 @@ def chunk_gated_delta_rule(
             cu_seqlens=cu_seqlens,
         )
 
-    o, _, final_state = fused_chunk_gdn_prefill(
+    o, checkpoints, final_state = fused_chunk_gdn_prefill(
         q=q,
         k=k,
         v=v,
@@ -198,7 +208,7 @@ def chunk_gated_delta_rule(
         scale=scale,
         initial_state=initial_state,
         output_final_state=output_final_state,
-        output_h=False,
+        checkpoint_every_n_tokens=checkpoint_every_n_tokens,
         output_o=True,
         cu_seqlens=cu_seqlens,
         is_log_space=is_log_space,
@@ -208,4 +218,6 @@ def chunk_gated_delta_rule(
     o = o.to(q.dtype)
     if squeeze_varlen_output:
         o = o.squeeze(0)
+    if checkpoint_every_n_tokens:
+        return o, final_state, checkpoints
     return o, final_state

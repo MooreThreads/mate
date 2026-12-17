@@ -110,6 +110,11 @@ the ``mate.deep_gemm`` aliases are the usual integration surface.
 - ``mate.deep_gemm.get_token_alignment_for_mega_moe``
 - ``mate.deep_gemm.transform_weights_for_mega_moe``
 - ``mate.deep_gemm.fp8_fp8_mega_moe``
+- ``mate.deep_gemm.get_block_m_for_mega_moe``
+- ``mate.deep_gemm.fp8_fp4_mega_moe``
+- ``mate.deep_gemm.get_mega_moe_capabilities``
+- ``mate.deep_gemm.is_mega_moe_available``
+- ``mate.deep_gemm.check_mega_moe_support``
 
 Hyperconnection
 ---------------
@@ -117,6 +122,7 @@ Hyperconnection
 Direct :doc:`Hyperconnection <api/hyperconnection>` APIs exposed at the
 top-level ``mate`` package and through ``mate.hyperconnection``.
 
+- ``mate.mega_mhc``
 - ``mate.mhc_pre``
 - ``mate.mhc_prenorm_gemm_sqrsum``
 - ``mate.mhc_pre_big_fuse``
@@ -179,6 +185,8 @@ native router path instead of a wrapper-level integration.
 
 - ``mate.hash_topk``
 - ``mate.moe_fused_gate``
+- ``mate.mega_gate`` — BF16 projection and sqrt-softplus routing;
+  see :doc:`MegaGate <api/mega_gate>`.
 
 The fused gate path is validated for GLM-5.3-Flash-style routing with ``288``
 experts.

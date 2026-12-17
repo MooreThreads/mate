@@ -139,6 +139,11 @@ def _silu_and_mul_post_quant_kernel(
     size_n,
     fp8_max,
     fp8_min,
+    activation_clamp,
+    activation_alpha,
+    activation_beta,
+    HAS_CLAMP: tl.constexpr,
+    HAS_SCALE: tl.constexpr,
     BLOCK_N: tl.constexpr,
     NUM_STAGE: tl.constexpr,
 ):
@@ -160,19 +165,33 @@ def _silu_and_mul_post_quant_kernel(
     for token_index in tl.range(
         token_id, token_num_cur_expert, block_num_per_expert, num_stages=NUM_STAGE
     ):
-        gate = tl.load(
+        gate_bf16 = tl.load(
             input_ptr_offs + token_index * stride_input_1,
             mask=offs_in_d < size_n,
             other=0.0,
-        ).to(tl.float32)
-        up = tl.load(
+        )
+        up_bf16 = tl.load(
             input_ptr_offs + token_index * stride_input_1 + size_n,
             mask=offs_in_d < size_n,
             other=0.0,
         )
-        gate = gate / (1 + tl.exp(-gate))
-        gate = gate.to(input_ptr.dtype.element_ty)
-        gate_up = up * gate
+        gate = gate_bf16.to(tl.float32)
+        up = up_bf16.to(tl.float32)
+        if HAS_CLAMP:
+            gate = (
+                tl.minimum(gate, activation_clamp)
+                .to(input_ptr.dtype.element_ty)
+                .to(tl.float32)
+            )
+            up = tl.clamp(up, -activation_clamp, activation_clamp)
+        if HAS_SCALE:
+            up = up + activation_beta
+            sig_in = activation_alpha * gate
+        else:
+            sig_in = gate
+        gate = gate / (1 + tl.exp(-sig_in))
+        gate = gate.to(input_ptr.dtype.element_ty).to(tl.float32)
+        gate_up = (up * gate).to(input_ptr.dtype.element_ty)
         output_s = tl.maximum(tl.max(tl.abs(gate_up)), 1e-10) / fp8_max
         output_q = tl.clamp(gate_up / output_s, fp8_min, fp8_max).to(
             output_ptr.dtype.element_ty
@@ -188,6 +207,9 @@ def _silu_and_mul_post_quant_kernel(
 def sglang_deep_ep_style_swiglu_quantize_fp8(
     gateup: torch.Tensor,
     masked_m: torch.Tensor,
+    activation_clamp: float | None = None,
+    activation_alpha: float | None = None,
+    activation_beta: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     intermediate_hidden = gateup.size(2) // 2
     out_fp8 = torch.empty(
@@ -203,6 +225,10 @@ def sglang_deep_ep_style_swiglu_quantize_fp8(
     block_num_per_expert = 64 if gateup.size(0) < 4 else 32
     block_n = 128
     finfo = torch.finfo(torch.float8_e4m3fn)
+    has_clamp = activation_clamp is not None and activation_clamp >= 0.0
+    has_scale = (activation_alpha is not None and float(activation_alpha) != 1.0) or (
+        activation_beta is not None and float(activation_beta) != 0.0
+    )
     _silu_and_mul_post_quant_kernel[
         (
             triton.cdiv(intermediate_hidden, block_n),
@@ -220,6 +246,11 @@ def sglang_deep_ep_style_swiglu_quantize_fp8(
         intermediate_hidden,
         finfo.max,
         -finfo.max,
+        float(activation_clamp) if has_clamp else -1.0,
+        float(activation_alpha) if activation_alpha is not None else 1.0,
+        float(activation_beta) if activation_beta is not None else 0.0,
+        HAS_CLAMP=has_clamp,
+        HAS_SCALE=has_scale,
         BLOCK_N=block_n,
         NUM_STAGE=6,
         num_warps=1,
@@ -242,8 +273,8 @@ def _python_low_latency_combine_kernel(
 ):
     assert hidden % 8 == 0
     num_tokens = T.dynamic("num_tokens")
-    threads = 512
     values_per_thread = 8
+    threads = min(512, hidden // values_per_thread)
 
     @T.prim_func
     def kernel(
@@ -471,6 +502,9 @@ def run_python_dispatch_deepgemm_reference(
     l2_weights: tuple[torch.Tensor, torch.Tensor],
     num_max_dispatch_tokens_per_rank: int,
     num_experts: int,
+    activation_clamp: float | None = None,
+    activation_alpha: float | None = None,
+    activation_beta: float | None = None,
 ) -> torch.Tensor:
     num_tokens, hidden = x_fp8.shape
     num_ranks = group.size()
@@ -513,7 +547,11 @@ def run_python_dispatch_deepgemm_reference(
     )
 
     down_input, down_input_scale = sglang_deep_ep_style_swiglu_quantize_fp8(
-        gateup_output, masked_m
+        gateup_output,
+        masked_m,
+        activation_clamp=activation_clamp,
+        activation_alpha=activation_alpha,
+        activation_beta=activation_beta,
     )
     del gateup_output
 
@@ -695,6 +733,8 @@ def _worker(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             sym_buffer=sym_buffer,
             cumulative_local_expert_recv_stats=None,
             activation_clamp=args.activation_clamp,
+            activation_alpha=getattr(args, "activation_alpha", None),
+            activation_beta=getattr(args, "activation_beta", None),
             fast_math=bool(args.fast_math),
         )
         torch.musa.synchronize()
@@ -718,6 +758,9 @@ def _worker(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             l2_weights=l2_weights,
             num_max_dispatch_tokens_per_rank=num_tokens,
             num_experts=num_experts,
+            activation_clamp=args.activation_clamp,
+            activation_alpha=getattr(args, "activation_alpha", None),
+            activation_beta=getattr(args, "activation_beta", None),
         )
         torch.musa.synchronize()
         dist.barrier(group=group)

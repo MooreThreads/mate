@@ -91,6 +91,7 @@ template <uint32_t kNumMaxTokensPerRank,
           bool     kDispatchOnly      = false,
           bool     kComputeOnly       = false,
           uint32_t kNumOwnerCtas      = 4,
+          bool     kUseSwigluScale    = false,
           uint32_t kNumStages         = 2,
           uint32_t kNumMmaWarpSquads  = 4,
           uint32_t kNumExpertsPerRank = kNumExperts / kNumRanks,
@@ -895,12 +896,16 @@ __global__ __launch_bounds__(kNumThreads,
                       gate_bf16 = ElementD(fminf(static_cast<float>(gate_bf16), activation_clamp));
                       up        = fminf(fmaxf(up, -activation_clamp), activation_clamp);
                     }
+                    if constexpr (kUseSwigluScale) {
+                      up += activation_linear_beta;
+                    }
                     gate_values[i] = static_cast<float>(gate_bf16);
                     up_values[i]   = up;
                   }
                   const float4 gate       = make_float4(gate_values[0], gate_values[1], gate_values[2], gate_values[3]);
                   const float4 up         = make_float4(up_values[0], up_values[1], up_values[2], up_values[3]);
-                  float4       gate_act   = mul(gate, mp31::activation_sigmoid_bst4(gate));
+                  const float4 sig_in     = kUseSwigluScale ? mul(activation_beta, gate) : gate;
+                  float4       gate_act   = mul(gate, mp31::activation_sigmoid_bst4(sig_in));
                   gate_act.x              = static_cast<float>(ElementD(gate_act.x));
                   gate_act.y              = static_cast<float>(ElementD(gate_act.y));
                   gate_act.z              = static_cast<float>(ElementD(gate_act.z));

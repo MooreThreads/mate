@@ -95,23 +95,6 @@ def _select_layernorm_schedule(hidden_size: int, num_rows: int) -> tuple[int, in
     return rows_per_block, threads_per_row, values_per_thread
 
 
-def _select_silu_schedule(hidden_size: int, num_rows: int) -> tuple[int, int, int]:
-    if hidden_size >= 8192:
-        threads_per_row = 256
-        rows_per_block = 2
-    elif hidden_size >= 2048:
-        threads_per_row = 128
-        rows_per_block = 4
-    else:
-        threads_per_row = 64
-        rows_per_block = 8
-
-    values_per_thread = 8
-    while rows_per_block > 1 and num_rows % rows_per_block != 0:
-        rows_per_block //= 2
-    return rows_per_block, threads_per_row, values_per_thread
-
-
 def _bench_seconds(
     fn: Callable[[], object],
     kernel_names: str | tuple[str, ...],
@@ -270,10 +253,8 @@ def _fused_add_rmsnorm_fp8_block_quant_bytes(
     )
 
 
-def _fused_rmsnorm_silu_flops(
-    num_tokens: int, hidden_size: int, threads_per_row: int
-) -> int:
-    return num_tokens * (8 * hidden_size + threads_per_row - 1)
+def _fused_rmsnorm_silu_flops(num_tokens: int, hidden_size: int) -> int:
+    return 8 * num_tokens * hidden_size
 
 
 def _fused_rmsnorm_silu_bytes(
@@ -656,9 +637,6 @@ def _run_fused_rmsnorm_silu(args: argparse.Namespace, device: torch.device) -> N
                 (batch_size, hidden_size), device=device, dtype=torch.bfloat16
             )
             weight = torch.randn((hidden_size,), device=device, dtype=torch.bfloat16)
-            rows_per_block, threads_per_row, _ = _select_silu_schedule(
-                hidden_size, batch_size
-            )
             for output_mode in args.output_modes:
                 if output_mode == "fp8":
                     out = torch.empty_like(x, dtype=torch.float8_e4m3fn)
@@ -667,11 +645,11 @@ def _run_fused_rmsnorm_silu(args: argparse.Namespace, device: torch.device) -> N
                 elif output_mode == "mxfp8":
                     if hidden_size % MXFP8_BLOCK_SIZE != 0:
                         continue
-                    out = torch.empty_like(x, dtype=torch.uint8)
+                    out = torch.empty_like(x, dtype=torch.float8_e4m3fn)
                     block_scale = torch.empty(
                         (batch_size, hidden_size // MXFP8_BLOCK_SIZE),
                         device=device,
-                        dtype=torch.uint8,
+                        dtype=torch.float8_e8m0fnu,
                     )
                     kernel_name = "tilelang_rmsnorm_silu_mxfp8"
                 else:
@@ -679,15 +657,13 @@ def _run_fused_rmsnorm_silu(args: argparse.Namespace, device: torch.device) -> N
                     block_scale = None
                     kernel_name = "tilelang_rmsnorm_silu_dense"
 
-                def runner() -> tuple[torch.Tensor, torch.Tensor | None]:
+                def runner() -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
                     return fused_rmsnorm_silu(
                         x,
                         weight,
                         eps=args.eps,
                         out=out,
                         block_scale=block_scale,
-                        rows_per_block=rows_per_block,
-                        threads_per_row=threads_per_row,
                     )
 
                 seconds = _bench_seconds(
@@ -702,7 +678,7 @@ def _run_fused_rmsnorm_silu(args: argparse.Namespace, device: torch.device) -> N
                     f"{batch_size}x{hidden_size}",
                     output_mode,
                     seconds,
-                    _fused_rmsnorm_silu_flops(batch_size, hidden_size, threads_per_row),
+                    _fused_rmsnorm_silu_flops(batch_size, hidden_size),
                     _fused_rmsnorm_silu_bytes(batch_size, hidden_size, output_mode),
                 )
 

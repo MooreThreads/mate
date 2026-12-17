@@ -140,9 +140,7 @@ struct ChunkKdaPrepareTileScheduler {
   using WorkDesc = ChunkKdaWorkDesc<IsVarlen, LogicalShape>;
   static_assert(std::is_integral_v<CuSeqlensElement>);
 
-  static constexpr int kChunk = LogicalShape::Chunk;
-  // Occupancy targets are architecture policy, while work partitioning is
-  // shared by the MP31 and MP32 kernel shells.
+  static constexpr int kChunk    = LogicalShape::Chunk;
   static constexpr int CtasPerMp = SchedulePolicy::PrepareCtasPerMp;
 
   struct Params {

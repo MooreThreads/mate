@@ -216,8 +216,7 @@ The returned FP32 `softmax_d` contains `sum(O * dO, dim=-1)` in logical LSE layo
 `(B,H,S)` or `(H,T)`, with unused Q rows zeroed. It does not reproduce CUDA
 implementation-specific scratch padding. TileLang accepts and ignores `sm_margin`.
 Kernel dtype, shape and architecture restrictions still apply: MP31 supports
-window backward; this release does not include the MP32 TileLang backward
-implementation. No forward recomputation is performed.
+window backward. No forward recomputation is performed.
 
 The independent `mate.fmha_backward` follows the FA3 C++ `mha_bwd` argument
 order: `dout, q, k, v, out, softmax_lse, dq, dk, dv, cu_seqlens_q, ...`.

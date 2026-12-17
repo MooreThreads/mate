@@ -471,6 +471,33 @@ KVCACHE_FEATURE_WORKLOADS = [
     )
 ]
 
+FP8_SWA_SINK_VERIFY_WORKLOADS = [
+    FmhaWorkload(
+        api=FmhaApi.KVCACHE,
+        verify_mode=FmhaVerifyMode.DIFF,
+        batch_size=4,
+        seqlen_q=seqlen_q,
+        seqlen_k=4096,
+        q_lengths=(seqlen_q,) * 4,
+        kv_lengths=(4096, 2500, 1100, 300),
+        num_heads_q=16,
+        num_heads_kv=2,
+        head_dim_qk=192,
+        head_dim_v=128,
+        dtype=torch.float8_e4m3fn,
+        q=RAGGED_TENSOR,
+        k_cache=PAGED_TENSOR,
+        v_cache=PAGED_TENSOR,
+        page_size=128,
+        learnable_sink=True,
+        causal=True,
+        window_size=(128, 0),
+        pack_gqa=pack_gqa,
+        num_splits=0,
+    )
+    for seqlen_q, pack_gqa in product((1, 2, 4), (None, True))
+]
+
 
 def _run_fmha_workload(workload: FmhaWorkload) -> None:
     operator = FmhaOperator()
@@ -499,6 +526,81 @@ def _run_fmha_workload(workload: FmhaWorkload) -> None:
 @torch.inference_mode()
 def test_metadata(workload: FmhaWorkload) -> None:
     _run_fmha_workload(workload)
+
+
+@supported_musa_compute_capability([31])
+@pytest.mark.parametrize(
+    ("batch_size", "num_splits"),
+    [(5, 3), (992, 1), (993, 1), (1000, 1), (1985, 1)],
+)
+@torch.inference_mode()
+def test_scheduler_metadata_prefix(batch_size: int, num_splits: int) -> None:
+    # One prefill, a mix of short decodes, and zero-length queries exercise both
+    # compaction and repeated prefix offsets, including the one-CTA and multi-CTA paths.
+    q_lengths = [257] + [(0, 1, 3)[i % 3] for i in range(batch_size - 1)]
+    cu_seqlens_q = (
+        torch.tensor([0, *q_lengths], dtype=torch.int32)
+        .cumsum(0, dtype=torch.int32)
+        .to("musa")
+    )
+    seqlen_k = 1024 if num_splits > 1 else 64
+    q = torch.randn((sum(q_lengths), 2, 64), dtype=torch.bfloat16, device="musa")
+    k, v = (
+        torch.randn((batch_size, seqlen_k, 1, 64), dtype=q.dtype, device=q.device)
+        for _ in range(2)
+    )
+    metadata = get_scheduler_metadata(
+        batch_size=batch_size,
+        max_seqlen_q=max(q_lengths),
+        max_seqlen_k=seqlen_k,
+        num_heads_q=q.shape[-2],
+        num_heads_kv=k.shape[-2],
+        headdim=q.shape[-1],
+        cu_seqlens_q=cu_seqlens_q,
+        qkv_dtype=q.dtype,
+        num_splits=num_splits,
+        pack_gqa=False,
+        mp_margin=3,
+    )
+    rounded = (batch_size + 3) // 4 * 4
+    legacy_size = 4 * rounded
+    assert metadata.numel() == legacy_size + rounded + 1
+    host_metadata = metadata.cpu()
+    prefix = host_metadata[legacy_size : legacy_size + batch_size + 1]
+    m_blocks = host_metadata[2 * rounded : 2 * rounded + batch_size]
+    assert prefix[0].item() == 0
+    torch.testing.assert_close(prefix.diff(), m_blocks, atol=0, rtol=0)
+    assert m_blocks.min().item() == 0
+    assert m_blocks.max().item() > 1
+
+    kwargs = dict(
+        cu_seqlens_q=cu_seqlens_q,
+        max_seqlen_q=max(q_lengths),
+        max_seqlen_k=seqlen_k,
+        pack_gqa=False,
+        sm_margin=3,
+        backend="mutlass",
+        return_softmax_lse=True,
+    )
+    if num_splits > 1:
+        assert metadata[:batch_size].max().item() > 1
+    out, lse = flash_attn_varlen_func(
+        q, k, v, scheduler_metadata=metadata, num_splits=num_splits, **kwargs
+    )
+    out_ref, lse_ref = flash_attn_varlen_func(q, k, v, num_splits=1, **kwargs)
+    torch.testing.assert_close(out.cpu(), out_ref.cpu(), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(lse.cpu(), lse_ref.cpu(), atol=2e-3, rtol=2e-3)
+
+    # Legacy/short buffers no longer carry the prefix and must be rejected.
+    with pytest.raises(AssertionError, match="metadata buffer is too small"):
+        flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            scheduler_metadata=metadata[:legacy_size],
+            num_splits=num_splits,
+            **kwargs,
+        )
 
 
 @pytest.mark.mate_dry_run
@@ -761,6 +863,14 @@ def test_kvcache_features(workload: FmhaWorkload) -> None:
 
 @pytest.mark.mate_dry_run
 @supported_musa_compute_capability([31])
+@pytest.mark.parametrize("workload", FP8_SWA_SINK_VERIFY_WORKLOADS, ids=str)
+@torch.inference_mode()
+def test_fp8_paged_swa_sink_verify(workload: FmhaWorkload) -> None:
+    _run_fmha_workload(workload)
+
+
+@pytest.mark.mate_dry_run
+@supported_musa_compute_capability([31])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize("head_dim_v", [256, 512])
 @pytest.mark.parametrize("page_size", [None, 32])
@@ -798,3 +908,146 @@ def test_kvcache_qv_rotary_layout(dtype, head_dim_v, page_size, rotary_interleav
         num_splits=0,
     )
     _run_fmha_workload(workload)
+
+
+@pytest.mark.mate_dry_run
+@supported_musa_compute_capability([31])
+@pytest.mark.parametrize("layout", ["packed", "dense", "paged-lsu", "paged-tme"])
+@torch.inference_mode()
+def test_fmha_v_tail_nan(layout):
+    options = {"device": "musa", "dtype": torch.float16}
+    valid, heads, dim = 65, 8, 128
+    if layout == "packed":
+        q = torch.ones((2, heads, dim), **options)
+        k = torch.ones((2 * valid, heads, dim), **options)
+        v = k.clone()
+        v[valid:] = float("nan")
+        out = flash_attn_varlen_func(
+            q,
+            k,
+            v,
+            cu_seqlens_q=torch.tensor([0, 1, 2], device="musa", dtype=torch.int32),
+            cu_seqlens_k=torch.tensor(
+                [0, valid, 2 * valid], device="musa", dtype=torch.int32
+            ),
+            max_seqlen_q=1,
+            max_seqlen_k=valid,
+            backend="mutlass",
+        )[:1]
+    else:
+        q = torch.ones((1, 1, heads, dim), **options)
+        if layout == "dense":
+            k = torch.ones((1, 128, heads, dim), **options)
+            v = k.clone()
+            v[:, valid:] = float("nan")
+            seqlen = torch.tensor([valid], device="musa", dtype=torch.int32)
+            out = flash_attn_varlen_func(q, k, v, seqused_k=seqlen, backend="mutlass")
+        else:
+            page_size = 32 if layout == "paged-lsu" else 64
+            num_pages = (valid + page_size - 1) // page_size
+            k = torch.ones((num_pages, page_size, heads, dim), **options)
+            v = k.clone()
+            v[-1, valid % page_size :] = float("nan")
+            page_table = torch.arange(num_pages, device="musa", dtype=torch.int32)[
+                None, :
+            ]
+            out = flash_attn_varlen_func(
+                q, k, v, page_table=page_table, max_seqlen_k=valid, backend="mutlass"
+            )
+    raise_complete_if_dry_run()
+    assert not torch.isnan(out).any()
+
+
+@supported_musa_compute_capability([31])
+@pytest.mark.parametrize(
+    "page_size", [None, 32, 16], ids=["dense", "paged-tme", "paged-lsu"]
+)
+@torch.inference_mode()
+def test_tf32_forward_split(page_size: int | None) -> None:
+    torch.manual_seed(666)
+    q = torch.randn(1, 65, 4, 64, device="musa", dtype=torch.float32)
+    k = torch.randn(1, 320, 2, 64, device="musa", dtype=torch.float32)
+    v = torch.randn_like(k)
+    original = [t.clone() for t in (q, k, v)]
+    used_k = torch.tensor([259], device="musa", dtype=torch.int32)
+    page_table = None
+    cache_k, cache_v = k, v
+    if page_size is not None:
+        pages = k.shape[1] // page_size
+        page_table = torch.arange(pages, device="musa", dtype=torch.int32)[None, :]
+        cache_k = k.reshape(pages, page_size, 2, 64)
+        cache_v = v.reshape_as(cache_k)
+    metadata = get_scheduler_metadata(
+        1,
+        65,
+        320,
+        4,
+        2,
+        64,
+        seqused_k=used_k,
+        qkv_dtype=torch.float32,
+        page_size=page_size,
+        num_splits=3,
+        pack_gqa=False,
+    )
+    out, lse, *_ = flash_attn_with_kvcache(
+        q,
+        cache_k,
+        cache_v,
+        cache_seqlens=used_k,
+        page_table=page_table,
+        scheduler_metadata=metadata,
+        num_splits=3,
+        pack_gqa=False,
+        return_softmax_lse=True,
+    )
+    raise_complete_if_dry_run()
+    ref, _, scores = attention_ref(
+        q.cpu().double(),
+        k[:, :259].cpu().double(),
+        v[:, :259].cpu().double(),
+        upcast=False,
+    )
+    assert out.dtype == lse.dtype == torch.float32
+    torch.testing.assert_close(out.cpu().double(), ref, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(
+        lse.cpu().double(), scores.logsumexp(-1), atol=1e-2, rtol=1e-3
+    )
+    assert metadata[0].item() > 1
+    for actual, expected in zip((q, k, v), original):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@supported_musa_compute_capability([31])
+@torch.inference_mode()
+def test_tf32_varlen_forward() -> None:
+    torch.manual_seed(666)
+    q, k, v = (
+        torch.randn(65, 4, 64, device="musa", dtype=torch.float32) for _ in range(3)
+    )
+    cu = torch.tensor([0, 33, 65], dtype=torch.int32, device="musa")
+    out, lse = flash_attn_varlen_func(
+        q,
+        k,
+        v,
+        cu,
+        cu,
+        33,
+        33,
+        return_softmax_lse=True,
+    )
+    raise_complete_if_dry_run()
+    assert out.dtype == lse.dtype == torch.float32
+    for start, end in ((0, 33), (33, 65)):
+        expected, _, scores = attention_ref(
+            *(t[None, start:end].cpu().double() for t in (q, k, v)), upcast=False
+        )
+        torch.testing.assert_close(
+            out[start:end].cpu().double(), expected[0], atol=1e-2, rtol=1e-2
+        )
+        torch.testing.assert_close(
+            lse[:, start:end].cpu().double(),
+            scores[0].logsumexp(-1),
+            atol=1e-2,
+            rtol=1e-3,
+        )

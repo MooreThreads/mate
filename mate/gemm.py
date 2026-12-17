@@ -178,18 +178,45 @@ def ragged_m_moe_gemm_16bit(
     if alignment_m is None:
         alignment_m = 128
 
+    major_a_mode = major_a_mode or "K"
+    major_b_mode = major_b_mode or "K"
+
     backend = cast(
         Literal["auto", "mubin", "mutlass"],
         resolve_backend(backend, supported=("mubin", "mutlass"), default="auto"),
     )
+    if gemm_mode == "per_token" and major_b_mode == "N":
+        if backend == "auto":
+            backend = "mutlass"
+        elif backend != "mutlass":
+            raise ValueError(
+                'N-major B requires backend="mutlass" for gemm_mode="per_token"'
+            )
 
     if gemm_mode == "per_token":
+        if major_a_mode != "K":
+            raise ValueError(
+                "16-bit per_token ragged MoE GEMM only supports K-major A, "
+                f"got major_a_mode={major_a_mode!r}"
+            )
+        if major_b_mode not in ("K", "N"):
+            raise ValueError(f"major_b_mode must be 'K' or 'N', got {major_b_mode!r}")
         if backend == "mutlass":
+            if input_a.dtype == torch.bfloat16:
+                kind = "bf16"
+            elif input_a.dtype == torch.float16:
+                kind = "fp16"
+            else:
+                raise ValueError(
+                    "16-bit ragged MoE GEMM requires bfloat16 or float16, "
+                    f"got {input_a.dtype}"
+                )
             dispatch_name, mod = get_deep_gemm_gemm_module(
-                kind="bf16",
+                kind=kind,
                 gemm_type=GEMM_TYPE_M_GROUPED_CONTIGUOUS,
                 config_m=input_a.shape[0],
                 alignment_m=alignment_m,
+                major_b_mode=major_b_mode,
             )
             mod.get_function(dispatch_name)(
                 input_a,
@@ -212,32 +239,24 @@ def ragged_m_moe_gemm_16bit(
             )
     elif gemm_mode == "per_expert":
         if backend == "mutlass":
-            dispatch_name, mod = get_deep_gemm_gemm_module(
-                kind="bf16",
-                gemm_type=GEMM_TYPE_M_GROUPED_CONTIGUOUS,
-                config_m=input_a.shape[0],
-                alignment_m=alignment_m,
+            raise ValueError(
+                'gemm_mode="per_expert" is not supported with backend="mutlass"; '
+                'use backend="mubin" or "auto"'
             )
-            mod.get_function(dispatch_name)(
-                input_a,
-                input_b,
-                out,
-                ragged_tokens_info,
-                0,
-                resolve_num_mps(input_a.device, num_mp),
-            )
-        else:
-            m_grouped_contig_gemm_16bit_mubin(
-                input_a,
-                input_b,
-                ragged_tokens_info,
-                out,
-                major_a_mode,
-                major_b_mode,
-                num_mp,
-            )
+        m_grouped_contig_gemm_16bit_mubin(
+            input_a,
+            input_b,
+            ragged_tokens_info,
+            out,
+            major_a_mode,
+            major_b_mode,
+            num_mp,
+        )
     else:
-        assert False, "Not supported gemm mode."
+        raise ValueError(
+            "ragged_m_moe_gemm_16bit supports gemm_mode 'per_token' or 'per_expert', "
+            f"got {gemm_mode!r}"
+        )
 
     return out
 
@@ -422,6 +441,9 @@ def ragged_m_moe_gemm_8bit(
     if alignment_m is None:
         alignment_m = 128
 
+    major_a_mode = major_a_mode or "K"
+    major_b_mode = major_b_mode or "K"
+
     backend = cast(
         Literal["auto", "mubin", "mutlass"],
         resolve_backend(backend, supported=("mubin", "mutlass"), default="auto"),
@@ -430,9 +452,18 @@ def ragged_m_moe_gemm_8bit(
         if backend == "auto":
             backend = "mutlass"
         elif backend != "mutlass":
-            raise ValueError('N-major B requires backend="mutlass"')
+            raise ValueError(
+                'N-major B requires backend="mutlass" for gemm_mode="per_token"'
+            )
 
     if gemm_mode == "per_token":
+        if major_a_mode != "K":
+            raise ValueError(
+                "8-bit per_token ragged MoE GEMM only supports K-major A, "
+                f"got major_a_mode={major_a_mode!r}"
+            )
+        if major_b_mode not in ("K", "N"):
+            raise ValueError(f"major_b_mode must be 'K' or 'N', got {major_b_mode!r}")
         if backend == "mutlass":
             a_fp8, scale_a = input_a
             b_fp8, scale_b = input_b
@@ -441,7 +472,7 @@ def ragged_m_moe_gemm_8bit(
                 gemm_type=GEMM_TYPE_M_GROUPED_CONTIGUOUS,
                 config_m=a_fp8.shape[0],
                 alignment_m=alignment_m,
-                major_b_mode=major_b_mode or "K",
+                major_b_mode=major_b_mode,
             )
             mod.get_function(dispatch_name)(
                 a_fp8,
@@ -465,37 +496,25 @@ def ragged_m_moe_gemm_8bit(
             )
     elif gemm_mode == "per_expert":
         if backend == "mutlass":
-            a_fp8, scale_a = input_a
-            b_fp8, scale_b = input_b
-            dispatch_name, mod = get_deep_gemm_gemm_module(
-                kind="fp8",
-                gemm_type=GEMM_TYPE_M_GROUPED_CONTIGUOUS,
-                config_m=a_fp8.shape[0],
-                alignment_m=alignment_m,
+            raise ValueError(
+                'gemm_mode="per_expert" is not supported with backend="mutlass"; '
+                'use backend="mubin" or "auto"'
             )
-            mod.get_function(dispatch_name)(
-                a_fp8,
-                scale_a,
-                b_fp8,
-                scale_b,
-                out,
-                ragged_tokens_info,
-                0,
-                resolve_num_mps(a_fp8.device, num_mp),
-            )
-        else:
-            m_grouped_contig_gemm_8bit_mubin(
-                input_a,
-                input_b,
-                ragged_tokens_info,
-                scale_granularity_mnk,
-                out,
-                major_a_mode,
-                major_b_mode,
-                num_mp,
-            )
+        m_grouped_contig_gemm_8bit_mubin(
+            input_a,
+            input_b,
+            ragged_tokens_info,
+            scale_granularity_mnk,
+            out,
+            major_a_mode,
+            major_b_mode,
+            num_mp,
+        )
     else:
-        assert False, "Not supported gemm mode"
+        raise ValueError(
+            "ragged_m_moe_gemm_8bit supports gemm_mode 'per_token' or 'per_expert', "
+            f"got {gemm_mode!r}"
+        )
 
     return out
 

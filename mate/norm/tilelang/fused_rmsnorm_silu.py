@@ -369,6 +369,10 @@ def _fused_rmsnorm_silu_impl(
     threads_per_row_override: int | None = None,
 ):
     num_tokens, hidden_size = input.shape
+    if rows_per_block_override is not None and (
+        rows_per_block_override <= 0 or num_tokens % rows_per_block_override != 0
+    ):
+        raise ValueError("rows_per_block must be positive and divide num_tokens")
     if output_mode == "mxfp8":
         rows_per_block, threads_per_row, values_per_thread = _select_mxfp8_schedule(
             hidden_size

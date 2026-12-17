@@ -174,7 +174,7 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
   using TileShapePU = Shape<Int<kChunk>, Int<kValueTile>, Int<kChunk>>;
   using TileShapeV  = Shape<Int<kChunk>, Int<kChunk>, Int<kValueTile>>;
 
-  // Built the way MP32 builds its collectives: the builder derives the SQMMA
+  // The builder derives the SQMMA
   // instruction and the smem layouts from the tile shape, and the cluster is
   // trivial (one CTA owns one kValueTile-wide value tile).
   using MmaPolicy = ChunkKdaMmaPolicy<mutlass::arch::Mp31,
@@ -365,8 +365,8 @@ struct Mp31ChunkKdaRecurrenceCollectiveTmeWarpSpecialized {
   // shifts the kernel parameter block and perturbs the feature-off register
   // allocation (Shared 204 -> 205).
   //
-  // `checkpoint_pool_rows` mirrors the contract field of the same name: unlike
-  // MP32, this Params does not inherit the collective's `Arguments`, so the
+  // `checkpoint_pool_rows` mirrors the contract field of the same name.
+  // This Params does not inherit the collective's `Arguments`, so the
   // resolved descriptor extent has to be copied in here.  The row *mapping* is
   // not here: the checkpoint cadence is a compile-time specialization axis
   // (`Components::CheckpointEveryNTokens`), so this payload carries only the

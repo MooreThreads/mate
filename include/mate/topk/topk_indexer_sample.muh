@@ -1,0 +1,500 @@
+// Exact sample/filter/select for precomputed BF16 indexer scores.
+// Threshold sampling changes only work volume; underflow/overflow always uses
+// the full exact selector. No score generation or probabilistic output pruning.
+#pragma once
+
+#include "topk_indexer_short.muh"
+constexpr int kSampleSize   = 1024;
+constexpr int kCandidateCap = 8192;
+constexpr int kGatherChunk  = 8192;
+
+__device__ __forceinline__ uint16_t sample_bf16_key(uint16_t raw) {
+  raw = raw == 0x8000u ? 0u : raw;
+  return raw ^ ((raw & 0x8000u) ? 0xffffu : 0x8000u);
+}
+
+__global__ void indexer_sample_threshold(
+    const uint16_t* input, const int32_t* lengths, int64_t cols, int k, int32_t* counts, int32_t* thresholds) {
+  __shared__ int histogram[256], scratch[kWarps], prefix, remaining, above;
+  const int      tid = threadIdx.x;
+  const int64_t  row = blockIdx.x, base = row * cols;
+  const int64_t  raw    = lengths ? lengths[row] : cols;
+  const int64_t  length = raw < 0 ? 0 : (raw > cols ? cols : raw);
+  if (tid == 0) counts[row] = length <= k ? -1 : 0;
+  if (length <= k) return;
+  const int samples  = length < kSampleSize ? static_cast<int>(length) : kSampleSize;
+  const int estimate = static_cast<int>((6ll * k * samples + length - 1) / length);
+  const int target   = estimate > samples ? samples : (estimate > 0 ? estimate : 1);
+  histogram[tid]     = 0;
+  __syncthreads();
+  for (int i = tid; i < samples; i += kThreads) {
+    const int64_t col = (static_cast<int64_t>(i) * length) / samples;
+    atomicAdd(&histogram[sample_bf16_key(input[base + col]) >> 8], 1);
+  }
+  __syncthreads();
+  int total;
+  int cumulative = block_scan(histogram[255 - tid], scratch, total);
+  if (cumulative >= target && cumulative - histogram[255 - tid] < target) {
+    prefix    = 255 - tid;
+    remaining = target - cumulative + histogram[255 - tid];
+  }
+  __syncthreads();
+  histogram[tid] = 0;
+  __syncthreads();
+  for (int i = tid; i < samples; i += kThreads) {
+    const int64_t  col = (static_cast<int64_t>(i) * length) / samples;
+    const uint16_t key = sample_bf16_key(input[base + col]);
+    if ((key >> 8) == prefix) atomicAdd(&histogram[key & 255u], 1);
+  }
+  __syncthreads();
+  cumulative = block_scan(histogram[255 - tid], scratch, total);
+  if (cumulative >= remaining && cumulative - histogram[255 - tid] < remaining) {
+    above = 255 - tid;
+  }
+  __syncthreads();
+  if (tid == 0) thresholds[row] = (prefix << 8) | above;
+}
+
+__global__ void indexer_gather_candidates(const uint16_t* input,
+                                          const int32_t*  lengths,
+                                          int64_t         cols,
+                                          const int32_t*  thresholds,
+                                          int32_t*        counts,
+                                          uint64_t*       candidates) {
+  const int      tid = threadIdx.x, lane = tid & 31, warp = tid / kWarp;
+  const int64_t  row = blockIdx.y, base = row * cols;
+  __shared__ int entry_count;
+  if (tid == 0) entry_count = counts[row];
+  __syncthreads();
+  if (entry_count < 0 || entry_count > kCandidateCap) return;
+  const int64_t  raw    = lengths ? lengths[row] : cols;
+  const int64_t  length = raw < 0 ? 0 : (raw > cols ? cols : raw);
+  const int64_t  begin  = static_cast<int64_t>(blockIdx.x) * kGatherChunk;
+  const int64_t  stop   = begin + kGatherChunk < length ? begin + kGatherChunk : length;
+  const uint16_t cutoff = static_cast<uint16_t>(thresholds[row]);
+  const unsigned lower  = (1u << lane) - 1u;
+  // Each warp processes coalesced consecutive columns; reservations assign
+  // arbitrary candidate slots, while composite keys retain original positions.
+  for (int64_t tile = begin + warp * kWarp; tile < stop; tile += kThreads) {
+    const int64_t  col   = tile + lane;
+    const bool     valid = col < stop;
+    const uint16_t key   = valid ? sample_bf16_key(input[base + col]) : 0u;
+    const bool     take  = valid && key >= cutoff;
+    const unsigned mask  = __ballot_sync(kMask, take);
+    if (mask) {
+      int start = 0;
+      if (lane == 0) start = atomicAdd(&counts[row], __popc(mask));
+      start          = __shfl_sync(kMask, start, 0);
+      const int slot = start + __popc(mask & lower);
+      if (take && slot < kCandidateCap) {
+        candidates[row * kCandidateCap + slot] =
+            (static_cast<uint64_t>(key) << 32) | (0xffffffffu - static_cast<uint32_t>(col));
+      }
+    }
+  }
+}
+
+__global__ void indexer_select_candidates(const mutlass::bfloat16_t* input,
+                                          const int32_t*             lengths,
+                                          int64_t                    cols,
+                                          int                        k,
+                                          const int32_t*             counts,
+                                          const uint64_t*            candidates,
+                                          float*                     values,
+                                          int32_t*                   indices) {
+  const int64_t row   = blockIdx.x;
+  const int     count = counts[row], tid = threadIdx.x;
+  if (count < k || count > kCandidateCap) {
+    select_exact(input, lengths, values, indices, cols, k);
+    return;
+  }
+  __shared__ int      histogram[256], scratch[kWarps];
+  __shared__ int      needed, resolved, exact_bin, write_count;
+  __shared__ uint64_t prefix;
+  if (tid == 0) {
+    needed      = k;
+    resolved    = 0;
+    exact_bin   = 0;
+    prefix      = 0;
+    write_count = 0;
+  }
+  __syncthreads();
+  // Scores are ordered BF16 (16bits), followed by inverse global column
+  // (32bits). Thresholding this complete key gives deterministic exact ties
+  // even though parallel gather assigned arbitrary candidate-buffer slots.
+  for (int pass = 0; pass < 6; ++pass) {
+    histogram[tid] = 0;
+    __syncthreads();
+    const int      shift    = 40 - pass * 8;
+    const uint64_t previous = prefix;
+    for (int i = tid; i < count; i += kThreads) {
+      const uint64_t key = candidates[row * kCandidateCap + i];
+      if (pass == 0 || (key >> (shift + 8)) == previous) atomicAdd(&histogram[(key >> shift) & 255u], 1);
+    }
+    __syncthreads();
+    const int bucket_count = histogram[255 - tid];
+    int       total;
+    const int cumulative = block_scan(bucket_count, scratch, total);
+    const int target     = needed;
+    __syncthreads();
+    if (cumulative >= target && cumulative - bucket_count < target) {
+      prefix    = (previous << 8) | static_cast<uint64_t>(255 - tid);
+      needed    = target - cumulative + bucket_count;
+      resolved  = (pass + 1) * 8;
+      exact_bin = bucket_count == needed;
+    }
+    __syncthreads();
+    if (exact_bin) break;
+  }
+  const int      shift  = 48 - resolved;
+  const uint64_t cutoff = prefix;
+  const int      lane = tid & 31, warp = tid / kWarp;
+  const unsigned lower = (1u << lane) - 1u;
+  for (int tile = warp * kWarp; tile < count; tile += kThreads) {
+    const int      i    = tile + lane;
+    const uint64_t key  = i < count ? candidates[row * kCandidateCap + i] : 0ull;
+    const bool     take = i < count && (key >> shift) >= cutoff;
+    const unsigned mask = __ballot_sync(kMask, take);
+    if (mask) {
+      int start = 0;
+      if (lane == 0) start = atomicAdd(&write_count, __popc(mask));
+      start = __shfl_sync(kMask, start, 0);
+      if (take) {
+        const int slot = start + __popc(mask & lower);
+        const int col  = static_cast<int>(0xffffffffu - static_cast<uint32_t>(key));
+        if (indices) indices[row * k + slot] = col;
+        if (values) values[row * k + slot] = static_cast<float>(input[row * cols + col]);
+      }
+    }
+  }
+}
+// A sample proposes a lower bound. The bounded survivors or the original row
+// are selected exactly, with ties resolved by increasing column.
+constexpr int kDenseSampleRetry = -2;
+template <int Threads>
+__device__ __forceinline__ void finish_sampled_bf16(const uint16_t* keys,
+                                                    const int*      cols,
+                                                    int*            coarse,
+                                                    int*            fine,
+                                                    int             count,
+                                                    int             width,
+                                                    int32_t*        output,
+                                                    int             sample_high = -1) {
+  constexpr int  K = 512;
+  __shared__ int high, low, above_hi, above_lo, out_count, tie_count;
+  const int      tid = threadIdx.x;
+  if (tid == 0) out_count = tie_count = above_hi = 0;
+  __syncthreads();
+  if (sample_high >= 0) {
+    int above_sample = 0;
+    for (int i = tid; i < count; i += Threads) {
+      const unsigned key   = keys[i];
+      const int      digit = key >> 8;
+      above_sample += digit > sample_high;
+      if (digit == sample_high) atomicAdd(fine + (key & 255), 1);
+    }
+#pragma unroll
+    for (int d = 16; d; d >>= 1) above_sample += __shfl_down_sync(kMask, above_sample, d);
+    if (!(tid & 31) && above_sample) atomicAdd(&above_hi, above_sample);
+    __syncthreads();
+    if (tid == 0) high = sample_high;
+  }
+  if (__syncthreads_or(sample_high < 0 || above_hi >= K)) {
+    if (sample_high >= 0) {
+      if (tid < 256) fine[tid] = 0;
+      __syncthreads();
+      for (int i = tid; i < count; i += Threads) atomicAdd(coarse + (keys[i] >> 8), 1);
+      __syncthreads();
+    }
+    short_find_cut(coarse, K, &high, &above_hi);
+    __syncthreads();
+    for (int i = tid; i < count; i += Threads) {
+      const unsigned key = keys[i];
+      if ((key >> 8) == high) atomicAdd(fine + (key & 255), 1);
+    }
+  }
+  __syncthreads();
+  short_find_cut(fine, K - above_hi, &low, &above_lo);
+  __syncthreads();
+  const unsigned exact  = (high << 8) | low;
+  const int      above  = above_hi + above_lo;
+  const int      needed = K - above;
+  const int      ties   = fine[low];
+  if (ties > needed && ties <= 64) {
+    __shared__ int tie_columns[64];
+    for (int i = tid; i < count; i += Threads) {
+      const unsigned key = keys[i];
+      if (key > exact) output[atomicAdd(&out_count, 1)] = cols[i];
+      if (key == exact) tie_columns[atomicAdd(&tie_count, 1)] = cols[i];
+    }
+    __syncthreads();
+    if (tid < ties) {
+      const int col  = tie_columns[tid];
+      int       rank = 0;
+      for (int i = 0; i < ties; ++i) rank += tie_columns[i] < col;
+      if (rank < needed) output[above + rank] = col;
+    }
+    return;
+  }
+  if (fine[low] > needed) {
+    int      rank   = needed;
+    unsigned prefix = 0;
+    for (int shift = width <= 65536 ? 8 : 16; shift >= 0; shift -= 8) {
+      if (tid < 256) coarse[tid] = 0;
+      __syncthreads();
+      for (int i = tid; i < count; i += Threads) {
+        const unsigned col = cols[i];
+        if (keys[i] == exact && (col >> (shift + 8)) == prefix) atomicAdd(coarse + (255 - ((col >> shift) & 255)), 1);
+      }
+      __syncthreads();
+      short_find_cut(coarse, rank, &high, &above_hi);
+      __syncthreads();
+      prefix = (prefix << 8) | (255 - high);
+      rank -= above_hi;
+      __syncthreads();
+    }
+    for (int i = tid; i < count; i += Threads) {
+      const unsigned key = keys[i], col = cols[i];
+      if (key > exact) output[atomicAdd(&out_count, 1)] = col;
+      if (key == exact && col <= prefix) output[above + atomicAdd(&tie_count, 1)] = col;
+    }
+  } else {
+    for (int i = tid; i < count; i += Threads) {
+      if (keys[i] >= exact) output[atomicAdd(&out_count, 1)] = cols[i];
+    }
+  }
+}
+
+template <int Threads>
+__global__ __launch_bounds__(Threads, 1) void indexer_bf16_dense_sample(const uint16_t* __restrict__ input,
+                                                                        int32_t* __restrict__ indices,
+                                                                        int width,
+                                                                        int fill) {
+  constexpr int       K = 512, Capacity = 4096;
+  __shared__ uint16_t keys[Capacity];
+  __shared__ int      cols[Capacity];
+  constexpr int       SampleCopies = 4;
+  __shared__ int      coarse[SampleCopies * 256], fine[256];
+  __shared__ int      high, low, above_hi, above_lo, count, nan_flag;
+  const int           tid    = threadIdx.x;
+  const int64_t       row    = blockIdx.x;
+  const auto*         source = input + row * width;
+  auto*               output = indices + row * K;
+  for (int i = tid; i < SampleCopies * 256; i += Threads) coarse[i] = 0;
+  if (tid < 256) fine[tid] = 0;
+  if (tid == 0) count = nan_flag = 0;
+  __syncthreads();
+  const int samples = width >= 524288 ? 16384 : (width >= 131072 ? 8192 : (width >= 65536 ? 4096 : 1024));
+  // The wider rows need more headroom because a miss invokes the full-row selector.
+  const int target = width >= 1048576                     ? (Threads == 1024 ? 1280 : 1536)
+                     : width >= 131072 && width <= 262144 ? 1536
+                                                          : 1024;
+  for (int col = tid; col < samples; col += Threads)
+    atomicAdd(coarse + (tid % SampleCopies) * 256 + (short_bf16_key(source[col]) >> 8), 1);
+  __syncthreads();
+  const int sample_rank = (target * samples + width - 1) / width;
+  short_find_cut<false, SampleCopies>(coarse, sample_rank, &high, &above_hi);
+  __syncthreads();
+  for (int col = tid; col < samples; col += Threads) {
+    const unsigned key = short_bf16_key(source[col]);
+    if ((key >> 8) == high) atomicAdd(fine + (key & 255), 1);
+  }
+  __syncthreads();
+  short_find_cut(fine, sample_rank - above_hi, &low, &above_lo);
+  __syncthreads();
+  const unsigned cutoff = (high << 8) | low;
+  __syncthreads();
+  if (tid < 256) {
+    coarse[tid] = 0;
+    fine[tid]   = 0;
+  }
+  __syncthreads();
+  bool           has_nan    = false;
+  const uint16_t raw_cutoff = cutoff ^ ((cutoff & 0x8000u) ? 0x8000u : 0xffffu);
+  using Bf4                 = __bf16 __attribute__((ext_vector_type(4)));
+  using U16x4               = uint16_t __attribute__((ext_vector_type(4)));
+  const Bf4 pivot           = __builtin_bit_cast(Bf4, U16x4{raw_cutoff, raw_cutoff, raw_cutoff, raw_cutoff});
+  // The unordered compare keeps either-sign NaNs visible to the sentinel path.
+  auto filter_vector = [&](const uint4& vec, int base) {
+    const uint32_t packed[] = {vec.x, vec.y, vec.z, vec.w};
+#pragma unroll
+    for (int group = 0; group < 2; ++group) {
+      const uint2 bits   = make_uint2(packed[2 * group], packed[2 * group + 1]);
+      const Bf4   values = __builtin_bit_cast(Bf4, bits);
+      auto        append = [&](uint16_t raw, int column) {
+        has_nan |= (raw & 0x7fffu) > 0x7f80u;
+        const int slot = atomicAdd(&count, 1);
+        if (slot < Capacity) {
+          keys[slot] = short_bf16_key(raw);
+          cols[slot] = column;
+        }
+      };
+      const uint2 flags = __builtin_bit_cast(uint2, __musa_lt_or_b_bst4_vv(values, pivot));
+      if (flags.x | flags.y) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const unsigned mask = i == 0 ? flags.x : flags.y;
+          const unsigned word = i == 0 ? bits.x : bits.y;
+          if (mask & 0xffffu) append(word, base + 4 * group + 2 * i);
+          if (mask >> 16) append(word >> 16, base + 4 * group + 2 * i + 1);
+        }
+      }
+    }
+  };
+  constexpr int Tile = Threads * 8;
+  for (int tile = 0; tile < width; tile += Tile) {
+    const int   base   = tile + tid * 8;
+    const auto* ptr    = reinterpret_cast<const uint4*>(source + base);
+    const uint4 loaded = *ptr;
+    filter_vector(loaded, base);
+  }
+  if (has_nan) atomicExch(&nan_flag, 1);
+  __syncthreads();
+  if (nan_flag) {
+    for (int i = tid; i < K; i += Threads) output[i] = i == 0 ? 0x3f3f3f3f : fill;
+    return;
+  }
+  if (count < K || count > Capacity) {
+    if (tid == 0) output[0] = kDenseSampleRetry;
+    return;
+  }
+  finish_sampled_bf16<Threads>(keys, cols, coarse, fine, count, width, output, cutoff >> 8);
+}
+
+__global__ void indexer_bf16_dense_sample_retry(const mutlass::bfloat16_t* input, int32_t* indices, int64_t width) {
+  const int64_t row = blockIdx.x;
+  if (__syncthreads_or(indices[row * 512] == kDenseSampleRetry))
+    select_exact(input, nullptr, nullptr, indices, width, 512);
+}
+
+constexpr int kWideBf16Parts   = 32;
+constexpr int kWideBf16PartCap = 128;
+
+__global__ void bf16_wide_cutoff(const uint16_t* input, int width, unsigned* pivots) {
+  constexpr int   Threads = 256, Copies = 8, Samples = 8192;
+  __shared__ int  histogram[Copies * 256], fine[256];
+  __shared__ int  high, low, above, unused;
+  const int       tid = threadIdx.x;
+  const uint16_t* row = input + static_cast<int64_t>(blockIdx.x) * width;
+  for (int i = tid; i < Copies * 256; i += Threads) histogram[i] = 0;
+  fine[tid] = 0;
+  __syncthreads();
+  for (int i = tid; i < Samples; i += Threads) {
+    atomicAdd(histogram + (tid % Copies) * 256 + (short_bf16_key(row[i]) >> 8), 1);
+  }
+  __syncthreads();
+  const int rank = (1024 * Samples + width - 1) / width;
+  short_find_cut<false, Copies>(histogram, rank, &high, &above);
+  __syncthreads();
+  for (int i = tid; i < Samples; i += Threads) {
+    const unsigned key = short_bf16_key(row[i]);
+    if ((key >> 8) == high) atomicAdd(fine + (key & 255u), 1);
+  }
+  __syncthreads();
+  short_find_cut(fine, rank - above, &low, &unused);
+  __syncthreads();
+  if (tid == 0) pivots[blockIdx.x] = (high << 8) | low;
+}
+
+__global__ void __launch_bounds__(256, 4) bf16_wide_gather(
+    const uint16_t* input, int width, const unsigned* pivots, int* part_counts, unsigned long long* candidates) {
+  __shared__ int count;
+  if (threadIdx.x == 0) count = 0;
+  const int      part = blockIdx.x, row = blockIdx.y, group = row * kWideBf16Parts + part;
+  const unsigned pivot     = pivots[row];
+  const uint16_t raw_pivot = pivot ^ ((pivot & 0x8000u) ? 0x8000u : 0xffffu);
+  using Bf4                = __bf16 __attribute__((ext_vector_type(4)));
+  using U16x4              = uint16_t __attribute__((ext_vector_type(4)));
+  const Bf4   threshold    = __builtin_bit_cast(Bf4, U16x4{raw_pivot, raw_pivot, raw_pivot, raw_pivot});
+  const auto* src          = reinterpret_cast<const uint4*>(input + static_cast<int64_t>(row) * width);
+  auto*       dst          = candidates + group * kWideBf16PartCap;
+  const int   chunk        = width / (8 * kWideBf16Parts);
+  const int   end          = (part + 1) * chunk;
+  bool        has_nan      = false;
+  __syncthreads();
+  for (int vec = part * chunk + threadIdx.x; vec < end; vec += blockDim.x) {
+    const uint4    bits     = src[vec];
+    const uint32_t packed[] = {bits.x, bits.y, bits.z, bits.w};
+#pragma unroll
+    for (int group = 0; group < 2; ++group) {
+      const auto half   = make_uint2(packed[2 * group], packed[2 * group + 1]);
+      const Bf4  values = __builtin_bit_cast(Bf4, half);
+      const auto flags  = __builtin_bit_cast(uint2, __musa_lt_or_b_bst4_vv(values, threshold));
+      if (flags.x | flags.y) {
+        auto append = [&](uint16_t raw, int col) {
+          has_nan |= (raw & 0x7fffu) > 0x7f80u;
+          const int slot = atomicAdd(&count, 1);
+          if (slot < kWideBf16PartCap) {
+            dst[slot] = (static_cast<unsigned long long>(short_bf16_key(raw)) << 32) | col;
+          }
+        };
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const unsigned mask = i == 0 ? flags.x : flags.y;
+          const unsigned word = i == 0 ? half.x : half.y;
+          const int      base = vec * 8 + group * 4 + 2 * i;
+          if (mask & 0xffffu) append(word, base);
+          if (mask >> 16) append(word >> 16, base + 1);
+        }
+      }
+    }
+  }
+  const bool any_nan = __syncthreads_or(has_nan);
+  if (threadIdx.x == 0) part_counts[group] = any_nan ? -1 : count;
+}
+
+__global__ void bf16_wide_finish(const mutlass::bfloat16_t* input,
+                                 int                        width,
+                                 const int*                 part_counts,
+                                 const unsigned long long*  candidates,
+                                 int32_t*                   indices,
+                                 int                        fill) {
+  constexpr int       K = 512;
+  __shared__ uint16_t keys[kWideBf16Parts * kWideBf16PartCap];
+  __shared__ int      cols[kWideBf16Parts * kWideBf16PartCap];
+  __shared__ int      coarse[256], fine[256], offsets[kWideBf16Parts];
+  __shared__ int      count, nan_flag;
+  const int           tid = threadIdx.x, row = blockIdx.x;
+  auto*               output = indices + row * K;
+  part_counts += row * kWideBf16Parts;
+  candidates += row * kWideBf16Parts * kWideBf16PartCap;
+  if (tid < 32) {
+    const int n    = part_counts[tid];
+    int       scan = n;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+      const int other = __shfl_up_sync(kMask, scan, offset);
+      if (tid >= offset) scan += other;
+    }
+    offsets[tid]        = scan - n;
+    const bool any_nan  = __any_sync(kMask, n < 0);
+    const bool overflow = __any_sync(kMask, n > kWideBf16PartCap);
+    if (tid == 31) {
+      nan_flag = any_nan;
+      count    = overflow ? 0 : scan;
+    }
+  }
+  coarse[tid] = fine[tid] = 0;
+  __syncthreads();
+  if (nan_flag) {
+    for (int i = tid; i < K; i += blockDim.x) output[i] = i == 0 ? 0x3f3f3f3f : fill;
+    return;
+  }
+  if (count < K) {
+    select_exact(input, nullptr, nullptr, indices, width, K);
+    return;
+  }
+  for (int i = tid; i < kWideBf16Parts * kWideBf16PartCap; i += blockDim.x) {
+    const int part = i / kWideBf16PartCap, j = i % kWideBf16PartCap;
+    if (j < part_counts[part]) {
+      const auto     candidate = candidates[i];
+      const int      position  = offsets[part] + j;
+      const unsigned key       = candidate >> 32;
+      keys[position]           = key;
+      cols[position]           = candidate;
+      atomicAdd(coarse + (key >> 8), 1);
+    }
+  }
+  __syncthreads();
+  finish_sampled_bf16<256>(keys, cols, coarse, fine, count, width, output);
+}

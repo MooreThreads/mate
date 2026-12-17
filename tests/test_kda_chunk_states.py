@@ -20,12 +20,6 @@ Oracle notes (measured on MP31 at HEAD 9667670d + this feature):
   file recorded the opposite (a 0.10-0.14 disagreement for i=1,2, blamed on the
   prepare workspace's ``k_restored`` depending on the total sequence length);
   that did not reproduce on MP31 after the prepare/recurrence rewrite.
-* It does reproduce on MP32.  K1 writes total-length-dependent values for a
-  fixed (chunk, head), so any oracle that relates a boundary in one run to a
-  differently sized run fails there; see ``_cross_run_oracle_is_usable``.  The
-  cross-run oracles below are therefore MP31-only, and every cadence test also
-  carries a same-run check (the coarse cadence against the stride-1 cadence of
-  the same total), which shares K1 and is exact on both arches.
 
 The snapshot is activation-typed even when the recurrent state is fp32: the
 kernel publishes the activation-typed state tile, so `chunk_states` still has to
@@ -78,29 +72,9 @@ def _normalize_last_dim(x):
     return x * torch.rsqrt((x * x).sum(dim=-1, keepdim=True) + 1.0e-6)
 
 
-def _cross_run_oracle_is_usable(device) -> bool:
-    """Whether a boundary can be compared against a differently sized run.
-
-    The cross-run oracles below are MP31-only.  MP32's K1 prepare kernel writes
-    values that depend on the *total* token count for a fixed (chunk, head):
-    measured on PH1S (MTT S6000, arch 3.2) at this commit and on pristine
-    `origin/master` 5713c341, `workspace_k_restored[chunk]` for the same chunk
-    and the same input prefix differs by up to 1.8e-1 between runs that differ
-    only in their trailing chunk count, while `workspace_total` (the gate
-    product) matches to 6e-13.  A NaN-prefilled workspace comes back fully
-    written, so it is a K1 value defect rather than an uninitialised tail.  Any
-    oracle that relates a boundary in one run to a *differently sized* run
-    therefore cannot be applied on MP32; the MP32 paths below check cadences
-    against each other within one run instead, which shares K1 and isolates K2.
-    """
-    # This release line renders only the MP31 arch tag, so a MUSA device here is
-    # never MP32 and the cross-run oracles always apply.
-    return True
-
-
 @torch.inference_mode()
 def reference_boundary_states(
-    q, k, v, g, beta, initial_state, a_log, dt_bias, *, seq_lens, round_every_chunk=None
+    q, k, v, g, beta, initial_state, a_log, dt_bias, *, seq_lens
 ):
     """Independent blockwise reference at the kernel's chunk size.
 
@@ -109,17 +83,7 @@ def reference_boundary_states(
     consumed snapshot is rounded to the activation dtype, which is what the
     kernel does (its accumulator is fp32; commit_state publishes an
     activation-typed copy).
-
-    ``round_every_chunk`` models the MP32 shared-state tile: MP32 carries the
-    state in the activation-typed shared tile, so every chunk's update is
-    rounded before the next Scale reads it, while MP31 keeps it in an fp32
-    accumulator and rounds only the published snapshot.  It defaults to the arch
-    of ``q`` so callers on MP32 hardware get the matching oracle.
     """
-    if round_every_chunk is None:
-        # MP31 carries the state in an fp32 accumulator and rounds only the
-        # published snapshot, so there is no per-chunk rounding to model.
-        round_every_chunk = False
     D = q.shape[-1]
     hv, hqk = v.shape[-2], q.shape[-2]
     grp = hv // hqk
@@ -181,10 +145,6 @@ def reference_boundary_states(
             u = rw(torch.bmm(a, tmp))
             kr = rw(kb * _exp2_ftz_like(gt[:, None] - gc))
             s = s * _exp2_ftz_like(gt)[:, None, :] + torch.bmm(kr.transpose(1, 2), u)
-            if round_every_chunk:
-                # MP32 stores the carried state in the activation-typed tile, so
-                # the next chunk reads the rounded update back.
-                s = rw(s)
             acc.append(s.transpose(-1, -2).clone())
         out.append(acc)
         bos = eos
@@ -452,192 +412,6 @@ def test_chunk_states_rejects_bad_pool() -> None:
         )
 
 
-@supported_musa_compute_capability([32])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-@pytest.mark.parametrize(
-    "seq_lens,is_varlen,has_state_in",
-    [
-        ([64], False, True),
-        ([33, 33], False, True),
-        ([17, 0, 33, 16], True, True),
-        ([33], False, False),
-    ],
-    ids=["dense", "dense_batch_tail", "varlen_tail_gaps", "zero_initial"],
-)
-@torch.inference_mode()
-def test_mp32_chunk_states_all_snapshots_controlled(
-    dtype, seq_lens, is_varlen, has_state_in
-) -> None:
-    """Exercise every snapshot with exact, finite Scale + UK state updates.
-
-    A hand-built K2 workspace isolates snapshot correctness from K1 rounding:
-    decayed and P are zero, inverse is identity on active tokens, and each
-    chunk adds one V vector into one logical key column while scaling S by 1/2.
-    The reference rounds the state after each chunk, matching MP32's shared
-    state representation. Both 64-value CTA slices contain distinct values.
-    """
-    from mate.jit.kda_ops import (
-        get_kda_recurrence_ops_function_name,
-        get_kda_recurrence_ops_module,
-        make_kda_ops_config,
-    )
-    from mate.kda import _allocate_kda_workspace
-
-    device = _get_runtime_device()
-    heads, nseq = 3, len(seq_lens)
-    batch = 1 if is_varlen else nseq
-    tokens = sum(seq_lens) if is_varlen else seq_lens[0]
-    chunks = -(-tokens // KDA_CHUNK)
-    rows = chunks + nseq if is_varlen else batch * chunks
-    offsets = [0]
-    for length in seq_lens:
-        offsets.append(offsets[-1] + length)
-    cu = torch.tensor(offsets, device=device, dtype=torch.int64) if is_varlen else None
-    workspace = _allocate_kda_workspace((rows, heads), device, dtype)
-    host_workspace = [
-        torch.zeros(tuple(field.shape), device="cpu", dtype=dtype)
-        for field in workspace
-    ]
-    _, restored, inverse, _, total = host_workspace
-    total.fill_(0.5)
-    value_axis = torch.arange(HEAD, device="cpu", dtype=torch.float32)
-    key_axis = torch.arange(HEAD, device="cpu", dtype=torch.float32)
-    state = torch.empty((nseq, heads, HEAD, HEAD), device="cpu", dtype=dtype)
-    for seq in range(nseq):
-        for head in range(heads):
-            state[seq, head] = (
-                (17 * seq + 11 * head + 3 * value_axis[:, None] + 5 * key_axis) % 113
-                - 56
-            ) / 512
-    values = torch.zeros((batch, tokens, heads, HEAD), device="cpu", dtype=dtype)
-    expected_rows = {}
-    expected_final = torch.empty_like(state)
-    for seq, length in enumerate(seq_lens):
-        current = state[seq].clone() if has_state_in else torch.zeros_like(state[seq])
-        base = -(-offsets[seq] // KDA_CHUNK) + seq if is_varlen else seq * chunks
-        for chunk in range(-(-length // KDA_CHUNK)):
-            record = base + chunk
-            expected_rows[record] = current.clone()
-            actual = min(KDA_CHUNK, length - chunk * KDA_CHUNK)
-            inverse[record, :, :actual, :actual] = torch.eye(
-                actual, device="cpu", dtype=dtype
-            )
-            update = torch.zeros_like(current, dtype=torch.float32)
-            token = (offsets[seq] if is_varlen else 0) + chunk * KDA_CHUNK
-            for head in range(heads):
-                key = (29 * chunk + 11 * head) % HEAD
-                # LogicalToSlot from mp32_head_dim_slot_frame.hpp.
-                slot = 32 * (key // 32) + 4 * (key % 8) + (key % 32) // 8
-                restored[record, head, 0, slot] = 1
-                vector = ((value_axis + 3 * seq + 7 * head) % 31 - 15) / 128
-                values[0 if is_varlen else seq, token, head] = vector
-                update[head, :, key] = vector
-            current = (current.float() * 0.5 + update).to(dtype)
-        expected_final[seq] = current
-    for field, host_field in zip(workspace, host_workspace):
-        field.copy_(host_field)
-
-    config = make_kda_ops_config(
-        dtype,
-        state_dtype=dtype,
-        cu_seqlens_dtype=torch.int64 if is_varlen else None,
-        has_state_in=has_state_in,
-        has_state_out=True,
-        has_chunk_states_out=True,
-        state_fp32=False,
-        has_gate_params=False,
-        is_varlen=is_varlen,
-        normalize_qk=False,
-    )
-    module = get_kda_recurrence_ops_module(config)
-    fn = module.get_function(get_kda_recurrence_ops_function_name(config))
-    values = values.to(device)
-    initial = state.to(device) if has_state_in else None
-    final = torch.empty_like(state, device=device)
-    out = torch.empty_like(values)
-    indices = torch.arange(nseq, device=device, dtype=torch.int32)
-    backing = torch.empty((rows + 2, heads, HEAD, HEAD), device=device, dtype=dtype)
-    pool = backing[1:-1]
-    untouched = [0, rows + 1] + [
-        row + 1 for row in range(rows) if row not in expected_rows
-    ]
-
-    for _ in range(3):
-        backing.fill_(float("nan"))
-        final.fill_(float("nan"))
-        out.fill_(float("nan"))
-        fn(values, out, *workspace, indices, initial, final, cu, pool)
-        observed = backing.cpu()
-        for row, expected in expected_rows.items():
-            torch.testing.assert_close(observed[row + 1], expected, rtol=0, atol=0)
-        assert torch.isnan(observed[untouched]).all(), (
-            "snapshot clobbered a guard or gap"
-        )
-        torch.testing.assert_close(final.cpu(), expected_final, rtol=0, atol=0)
-        assert torch.count_nonzero(out).item() == 0
-    print(
-        f"MP32_SNAPSHOTS dtype={dtype} sequences={seq_lens} heads={heads} "
-        f"active_rows={len(expected_rows)} repetitions=3 exact=PASS"
-    )
-
-
-@supported_musa_compute_capability([32])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-@torch.inference_mode()
-def test_mp32_chunk_states_public_api(dtype) -> None:
-    """The public wrapper dispatches both activation dtypes to MP32 snapshots."""
-    device = _get_runtime_device()
-    tokens, heads = 3 * KDA_CHUNK, 3
-    zeros = torch.zeros((1, tokens, heads, HEAD), device=device, dtype=dtype)
-    beta = torch.zeros((1, tokens, heads), device=device, dtype=dtype)
-    pattern = torch.arange(heads * HEAD * HEAD, device="cpu", dtype=torch.float32)
-    state = ((pattern % 113 - 56) / 512).reshape(1, heads, HEAD, HEAD).to(device, dtype)
-    pool = torch.full((3, heads, HEAD, HEAD), float("nan"), device=device, dtype=dtype)
-    out, final = chunk_kda(
-        zeros,
-        zeros,
-        zeros,
-        zeros,
-        beta,
-        initial_state=state,
-        output_final_state=True,
-        use_qk_l2norm_in_kernel=False,
-        chunk_states=pool,
-    )
-    torch.testing.assert_close(pool, state.expand_as(pool), rtol=0, atol=0)
-    torch.testing.assert_close(final, state, rtol=0, atol=0)
-    assert torch.count_nonzero(out).item() == 0
-
-
-@supported_musa_compute_capability([32])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
-@pytest.mark.parametrize("mismatch", ["pool", "state", "fp32_pool"])
-def test_mp32_chunk_states_reject_mismatched_dtypes(dtype, mismatch) -> None:
-    device = _get_runtime_device()
-    other_dtype = torch.float16 if dtype == torch.bfloat16 else torch.bfloat16
-    zeros = torch.zeros((1, KDA_CHUNK, 1, HEAD), device=device, dtype=dtype)
-    beta = torch.zeros((1, KDA_CHUNK, 1), device=device, dtype=dtype)
-    state = torch.zeros(
-        (1, 1, HEAD, HEAD),
-        device=device,
-        dtype=torch.float32 if mismatch == "state" else dtype,
-    )
-    pool_dtype = (
-        torch.float32
-        if mismatch == "fp32_pool"
-        else other_dtype
-        if mismatch == "pool"
-        else dtype
-    )
-    pool = torch.empty((1, 1, HEAD, HEAD), device=device, dtype=pool_dtype)
-    with pytest.raises(
-        (TypeError, NotImplementedError), match="state|dtype|activation|fp32"
-    ):
-        chunk_kda(
-            zeros, zeros, zeros, zeros, beta, initial_state=state, chunk_states=pool
-        )
-
-
 @pytest.mark.parametrize("arch_list, expected_token", [("3.1", "mp31")])
 def test_prepare_launch_policy_follows_the_arch_tag(
     monkeypatch, arch_list: str, expected_token: str
@@ -676,7 +450,7 @@ def test_jit_identity_is_arch_distinct(monkeypatch) -> None:
     # the extra key must not survive normalization into the rendered config
     assert "arch" not in kda_ops._normalize_kda_ops_config(dict(mp31_key))
 
-    monkeypatch.setenv("MATE_MUSA_ARCH_LIST", "3.2")
+    monkeypatch.setenv("MATE_MUSA_ARCH_LIST", "9.9")
     with pytest.raises(ValueError, match="mp31"):
         kda_ops.resolve_kda_arch()
 
@@ -845,11 +619,7 @@ def _run_with_cadence(t, *, tokens, every_n_tokens, device, cu_seqlens=None):
     ids=["c16", "c32", "c64"],
 )
 def test_checkpoint_cadence_matches_reference(every_n_tokens: int) -> None:
-    """Each entry equals the reference state at that token boundary.
-
-    MP31-only: the oracle relates entries to separately sized prefix runs, which
-    MP32's K1 defect rules out.  See `_cross_run_oracle_is_usable`.
-    """
+    """Each entry equals the reference state at that token boundary."""
     device = _get_runtime_device()
     hv, hqk = 4, 2
     tokens = 8 * KDA_CHUNK
@@ -971,12 +741,7 @@ def test_checkpoint_cadence_without_final_state_returns_empty_final() -> None:
 
 @supported_musa_compute_capability([31])
 def test_checkpoint_cadence_varlen_prefix_rows() -> None:
-    """Sequences pack back to back in cu_seqlens order.
-
-    MP31-only: comparing the packed rows against the reference and against
-    separately sized prefix runs needs the cross-run oracle that MP32's K1
-    defect rules out.  See `_cross_run_oracle_is_usable`.
-    """
+    """Sequences pack back to back in cu_seqlens order."""
     device = _get_runtime_device()
     hv, hqk = 4, 2
     every_n_tokens = 2 * KDA_CHUNK
@@ -1176,7 +941,7 @@ def test_checkpoint_cadence_accepts_an_fp32_state() -> None:
     torch.testing.assert_close(
         checkpoints[0], fp32_state[0].to(checkpoints.dtype), rtol=0, atol=0
     )
-    # Same-total consistency, exact on every arch (see `_cross_run_oracle_is_usable`).
+    # Same-total consistency, at different checkpoint intervals.
     stride = every_n_tokens // KDA_CHUNK
     valid = (tokens - 1) // every_n_tokens + 1
     _, _, every_chunk = chunk_kda(
@@ -1196,28 +961,27 @@ def test_checkpoint_cadence_accepts_an_fp32_state() -> None:
             checkpoints[j], every_chunk[j * stride], rtol=0, atol=0
         )
 
-    if _cross_run_oracle_is_usable(device):
-        # Every valid entry matches the independent blockwise reference seeded
-        # with the same fp32 state: the pool dtype is decoupled, the recurrence
-        # is not.
-        ref = reference_boundary_states(
-            t["q"],
-            t["k"],
-            t["v"],
-            t["g"],
-            t["beta"],
-            fp32_state,
-            t["a_log"],
-            t["dt_bias"],
-            seq_lens=[tokens],
-        )[0]
-        for j in range(1, valid):
-            torch.testing.assert_close(
-                checkpoints[j],
-                ref[j * stride].to(checkpoints.dtype),
-                rtol=2e-2,
-                atol=2e-2,
-            )
+    # Every valid entry matches the independent blockwise reference seeded
+    # with the same fp32 state: the pool dtype is decoupled, the recurrence
+    # is not.
+    ref = reference_boundary_states(
+        t["q"],
+        t["k"],
+        t["v"],
+        t["g"],
+        t["beta"],
+        fp32_state,
+        t["a_log"],
+        t["dt_bias"],
+        seq_lens=[tokens],
+    )[0]
+    for j in range(1, valid):
+        torch.testing.assert_close(
+            checkpoints[j],
+            ref[j * stride].to(checkpoints.dtype),
+            rtol=2e-2,
+            atol=2e-2,
+        )
     # An fp32 state that is exactly bf16-representable reproduces the
     # activation-typed run bitwise: only the container differs.
     bf16_state = fp32_state.to(torch.bfloat16)
@@ -1253,51 +1017,6 @@ def test_checkpoint_cadence_accepts_an_fp32_state() -> None:
     torch.testing.assert_close(bf16_final[0], final[0], rtol=0, atol=0)
 
 
-@supported_musa_compute_capability([32])
-def test_mp32_checkpoint_cadence_matches_reference() -> None:
-    """MP32 writes the compact cadence rows and they agree with its own run.
-
-    A boundary in a six-chunk run cannot be compared against a separately sized
-    prefix run on MP32: K1's per-chunk values depend on the total token count
-    (see `_cross_run_oracle_is_usable`).  The state inside one run is still well
-    defined, so this checks the cadence against the stride-1 cadence of the
-    *same* run, which shares K1 and isolates the row mapping and the snapshot
-    store.
-    """
-    device = _get_runtime_device()
-    hv, hqk = 2, 1
-    every_n_tokens = 2 * KDA_CHUNK
-    tokens = 6 * KDA_CHUNK
-    t = _make_inputs(
-        device=device,
-        batch=1,
-        tokens=tokens,
-        hqk=hqk,
-        hv=hv,
-        state_dtype=torch.bfloat16,
-    )
-    rows = _kda_checkpoint_rows(
-        batch=1, num_tokens=tokens, every_n_tokens=every_n_tokens
-    )
-    _, final, checkpoints = _run_with_cadence(
-        t, tokens=tokens, every_n_tokens=every_n_tokens, device=device
-    )
-    assert checkpoints.shape[0] == rows
-    torch.testing.assert_close(checkpoints[0], t["state"][0], rtol=0, atol=0)
-    stride = every_n_tokens // KDA_CHUNK
-    valid = (tokens - 1) // every_n_tokens + 1
-    _, _, every_chunk = _run_with_cadence(
-        t, tokens=tokens, every_n_tokens=KDA_CHUNK, device=device
-    )
-    for j in range(1, valid):
-        torch.testing.assert_close(
-            checkpoints[j], every_chunk[j * stride], rtol=0, atol=0
-        )
-    # The last cadence row is the state entering the last cadence interval, not
-    # the end-of-sequence state.
-    assert not torch.equal(checkpoints[valid - 1], final[0])
-
-
 def test_checkpoint_cadence_dense_batch_rows() -> None:
     """A dense batch packs one sequence's entries after another's."""
     device = _get_runtime_device()
@@ -1329,7 +1048,7 @@ def test_checkpoint_cadence_dense_batch_rows() -> None:
         base = b * per_sequence
         torch.testing.assert_close(checkpoints[base], t["state"][b], rtol=0, atol=0)
 
-    # Same-total consistency, exact on every arch (see `_cross_run_oracle_is_usable`):
+    # Same-total consistency, at different checkpoint intervals:
     # each batch row's cadence entries are the stride-1 entries of that row.
     _, _, every_chunk = _run_with_cadence(
         t, tokens=tokens, every_n_tokens=KDA_CHUNK, device=device
@@ -1341,9 +1060,6 @@ def test_checkpoint_cadence_dense_batch_rows() -> None:
             torch.testing.assert_close(
                 checkpoints[base + j], every_chunk[base16 + j * stride], rtol=0, atol=0
             )
-
-    if not _cross_run_oracle_is_usable(device):
-        return  # MP32's K1 defeats a cross-run oracle.
 
     for b in range(batch):
         base = b * per_sequence
@@ -1502,7 +1218,7 @@ def test_checkpoint_cadence_varlen_empty_sequence() -> None:
         # Entry 0 is the incoming state, bitwise.
         torch.testing.assert_close(checkpoints[base], states[seq_idx], rtol=0, atol=0)
 
-    # Same-total consistency, exact on every arch (see `_cross_run_oracle_is_usable`).
+    # Same-total consistency, at different checkpoint intervals.
     stride = every_n_tokens // KDA_CHUNK
     _, _, every_chunk = chunk_kda(
         q,
@@ -1527,18 +1243,17 @@ def test_checkpoint_cadence_varlen_empty_sequence() -> None:
                 atol=0,
             )
 
-    if _cross_run_oracle_is_usable(device):
-        ref = reference_boundary_states(
-            q, k, v, g, beta, states, t["a_log"], t["dt_bias"], seq_lens=seq_lens
-        )
-        for seq_idx, base in enumerate(bases):
-            for j in range(1, counts[seq_idx]):
-                torch.testing.assert_close(
-                    checkpoints[base + j],
-                    ref[seq_idx][j * stride].to(checkpoints.dtype),
-                    rtol=2e-2,
-                    atol=2e-2,
-                )
+    ref = reference_boundary_states(
+        q, k, v, g, beta, states, t["a_log"], t["dt_bias"], seq_lens=seq_lens
+    )
+    for seq_idx, base in enumerate(bases):
+        for j in range(1, counts[seq_idx]):
+            torch.testing.assert_close(
+                checkpoints[base + j],
+                ref[seq_idx][j * stride].to(checkpoints.dtype),
+                rtol=2e-2,
+                atol=2e-2,
+            )
 
     # The empty sequence carries its incoming state through to final_state.
     torch.testing.assert_close(final[1], states[1], rtol=0, atol=0)

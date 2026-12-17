@@ -13,6 +13,7 @@ from ..launcher import get_mubin_launch_function, render_gemm_mubin_launcher
 from .dispatch import (
     RAGGED_EXPERT_LAYOUT_BLOCK_CANDIDATES,
     MoeGemmMubinDispatcher,
+    get_k_contig_bf16_fp32_block,
     get_moe_gemm_mubin_dispatcher,
 )
 from .types import (
@@ -551,6 +552,17 @@ def ragged_k_moe_gemm_16bit_mubin(
     out: torch.Tensor,
     num_mp: Optional[int] = None,
 ):
+    kernel_block_override = None
+    if a.dtype == b.dtype == torch.bfloat16 and out.dtype == torch.float32:
+        dispatch_num_mp = (
+            num_mp if num_mp is not None else get_physical_num_mps(a.device)
+        )
+        kernel_block_override = get_k_contig_bf16_fp32_block(
+            a.shape[1],
+            b.shape[1],
+            ragged_tokens_info.numel(),
+            dispatch_num_mp,
+        )
     kernel_path, launch = _get_gemm_mubin_launch_plan(
         "get_k_contig_asm_id",
         type_a=a.dtype,
@@ -560,6 +572,7 @@ def ragged_k_moe_gemm_16bit_mubin(
         quant_mode_a=TensorQuantMode.NO_QUANT,
         quant_mode_b=TensorQuantMode.NO_QUANT,
         major_scale_a=TensorMajor.MN,
+        kernel_block_override=kernel_block_override,
     )
     launch(
         kernel_path,  # object_path

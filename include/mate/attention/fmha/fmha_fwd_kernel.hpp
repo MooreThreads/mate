@@ -4,6 +4,7 @@
 #include <mutlass/kernel_hardware_info.hpp>
 #include <mutlass/pipeline/pipeline.hpp>
 
+#include "mate/common/barrier_mp31.hpp"
 #include "named_barrier.hpp"
 #include "pipeline_ws.hpp"
 
@@ -81,7 +82,8 @@ struct FmhaFwdKernelWarpSpecialized {
   using Element      = typename CollectiveMainloop::Element;
 
   struct MUTE_ALIGNAS(1) BarrierStorage {
-    uint8_t NamedBarriers[static_cast<int32_t>(FwdNamedBarriers::NumFwdNamedBarriers)];
+    uint8_t NamedBarriers[static_cast<int>(FwdNamedBarriers::NumFwdNamedBarriers)];
+    uint8_t VTailClear[CollectiveMainloop::NumVTailClearBarriers];
     uint8_t PipelineQ[MainloopPipelineQ::NumBarriers];
     uint8_t PipelineQv[MainloopPipelineQv::NumBarriers];
     uint8_t PipelineK[MainloopPipelineK::NumBarriers];
@@ -261,6 +263,13 @@ struct FmhaFwdKernelWarpSpecialized {
         mutlass::make_producer_start_state_warpspecialized<MainloopPipelineVNew>();
     MainloopPipelineVNewState mainloop_pipe_v_new_consumer_state;
 
+    mate::Mp31AsyncBarrier v_tail_clear_barrier(reinterpret_cast<uint64_t>(&barrier_storage->VTailClear));
+    if constexpr (CollectiveMainloop::ClearVarlenVTail) {
+      if (warp_idx == 0) {
+        v_tail_clear_barrier.init(NumPVMmaWarps);
+      }
+    }
+
     NamedBarrier pipeline_wrap_phase_0(reinterpret_cast<uint64_t>(
         &barrier_storage->NamedBarriers[static_cast<int32_t>(FwdNamedBarriers::PipelineWrapPhase0)]));
     NamedBarrier pipeline_wrap_phase_1(reinterpret_cast<uint64_t>(
@@ -337,23 +346,20 @@ struct FmhaFwdKernelWarpSpecialized {
         //          split_idx);
         // }
 
-        SeqlenInfo seqlen_info{
-            static_cast<uint32_t>(get<2>(block_coord)) /* batch_idx */,
-            static_cast<uint32_t>(get<0>(params.mainloop.shape_Q)) /* seqlen_q_static */,
-            static_cast<uint32_t>(!CollectiveMainloop::IsPagedKV /* seqlen_k_static */
-                                      ? size<0>(params.mainloop.shape_K)
-                                      : size<0>(params.mainloop.shape_K) * size<1>(params.mainloop.shape_pagetable)),
-            static_cast<uint32_t>(get<0>(params.mainloop.shape_K_new)) /* shape_K_new_0 */,
-            params.mainloop.cu_seqlens_q /* cu_seqlens_q */,
-            params.mainloop.cu_seqlens_k /* cu_seqlens_k */,
-            params.mainloop.cu_seqlens_k_new /* cu_seqlens_k_new */,
-            params.mainloop.seqused_q /* seqused_q */,
-            params.mainloop.seqused_k /* seqused_k */,
-            params.mainloop.leftpad_k /* ptr_leftpad_k */,
-            params.mainloop.seqlens_rotary /* seqlens_rotary */,
-            params.mainloop.cp_world_size /* cp_world_size */,
-            params.mainloop.cp_rank /* cp_rank */,
-            params.mainloop.cp_tot_seqused_k /* cp_tot_seqused_k */};
+        SeqlenInfo seqlen_info{static_cast<uint32_t>(get<2>(block_coord)) /* batch_idx */,
+                               static_cast<uint32_t>(get<0>(params.mainloop.shape_Q)) /* seqlen_q_static */,
+                               static_cast<uint32_t>(params.mainloop.seqlen_k_static) /* seqlen_k_static */,
+                               static_cast<uint32_t>(get<0>(params.mainloop.shape_K_new)) /* shape_K_new_0 */,
+                               params.mainloop.cu_seqlens_q /* cu_seqlens_q */,
+                               params.mainloop.cu_seqlens_k /* cu_seqlens_k */,
+                               params.mainloop.cu_seqlens_k_new /* cu_seqlens_k_new */,
+                               params.mainloop.seqused_q /* seqused_q */,
+                               params.mainloop.seqused_k /* seqused_k */,
+                               params.mainloop.leftpad_k /* ptr_leftpad_k */,
+                               params.mainloop.seqlens_rotary /* seqlens_rotary */,
+                               params.mainloop.cp_world_size /* cp_world_size */,
+                               params.mainloop.cp_rank /* cp_rank */,
+                               params.mainloop.cp_tot_seqused_k /* cp_tot_seqused_k */};
 
         if constexpr (IsAppendKV) {
           barrier_kv.sync();
@@ -413,23 +419,20 @@ struct FmhaFwdKernelWarpSpecialized {
 
           auto block_coord = make_shape(block_idx, head_idx, batch_idx, split_idx);
 
-          SeqlenInfo seqlen_info{
-              static_cast<uint32_t>(get<2>(block_coord)) /* batch_idx */,
-              static_cast<uint32_t>(get<0>(params.mainloop.shape_Q)) /* seqlen_q_static */,
-              static_cast<uint32_t>(!CollectiveMainloop::IsPagedKV /* seqlen_k_static */
-                                        ? size<0>(params.mainloop.shape_K)
-                                        : size<0>(params.mainloop.shape_K) * size<1>(params.mainloop.shape_pagetable)),
-              static_cast<uint32_t>(get<0>(params.mainloop.shape_K_new)) /* shape_K_new_0 */,
-              params.mainloop.cu_seqlens_q /* cu_seqlens_q */,
-              params.mainloop.cu_seqlens_k /* cu_seqlens_k */,
-              params.mainloop.cu_seqlens_k_new /* cu_seqlens_k_new */,
-              params.mainloop.seqused_q /* seqused_q */,
-              params.mainloop.seqused_k /* seqused_k */,
-              params.mainloop.leftpad_k /* ptr_leftpad_k */,
-              params.mainloop.seqlens_rotary /* seqlens_rotary */,
-              params.mainloop.cp_world_size /* cp_world_size */,
-              params.mainloop.cp_rank /* cp_rank */,
-              params.mainloop.cp_tot_seqused_k /* cp_tot_seqused_k */};
+          SeqlenInfo seqlen_info{static_cast<uint32_t>(get<2>(block_coord)) /* batch_idx */,
+                                 static_cast<uint32_t>(get<0>(params.mainloop.shape_Q)) /* seqlen_q_static */,
+                                 static_cast<uint32_t>(params.mainloop.seqlen_k_static) /* seqlen_k_static */,
+                                 static_cast<uint32_t>(get<0>(params.mainloop.shape_K_new)) /* shape_K_new_0 */,
+                                 params.mainloop.cu_seqlens_q /* cu_seqlens_q */,
+                                 params.mainloop.cu_seqlens_k /* cu_seqlens_k */,
+                                 params.mainloop.cu_seqlens_k_new /* cu_seqlens_k_new */,
+                                 params.mainloop.seqused_q /* seqused_q */,
+                                 params.mainloop.seqused_k /* seqused_k */,
+                                 params.mainloop.leftpad_k /* ptr_leftpad_k */,
+                                 params.mainloop.seqlens_rotary /* seqlens_rotary */,
+                                 params.mainloop.cp_world_size /* cp_world_size */,
+                                 params.mainloop.cp_rank /* cp_rank */,
+                                 params.mainloop.cp_tot_seqused_k /* cp_tot_seqused_k */};
 
           mainloop.transpose(block_coord,
                              params.mainloop,
@@ -477,23 +480,20 @@ struct FmhaFwdKernelWarpSpecialized {
         //          num_splits);
         // }
 
-        SeqlenInfo seqlen_info{
-            static_cast<uint32_t>(get<2>(block_coord)) /* batch_idx */,
-            static_cast<uint32_t>(get<0>(params.mainloop.shape_Q)) /* seqlen_q_static */,
-            static_cast<uint32_t>(!CollectiveMainloop::IsPagedKV /* seqlen_k_static */
-                                      ? size<0>(params.mainloop.shape_K)
-                                      : size<0>(params.mainloop.shape_K) * size<1>(params.mainloop.shape_pagetable)),
-            static_cast<uint32_t>(get<0>(params.mainloop.shape_K_new)) /* shape_K_new_0 */,
-            params.mainloop.cu_seqlens_q /* cu_seqlens_q */,
-            params.mainloop.cu_seqlens_k /* cu_seqlens_k */,
-            params.mainloop.cu_seqlens_k_new /* cu_seqlens_k_new */,
-            params.mainloop.seqused_q /* seqused_q */,
-            params.mainloop.seqused_k /* seqused_k */,
-            params.mainloop.leftpad_k /* ptr_leftpad_k */,
-            params.mainloop.seqlens_rotary /* seqlens_rotary */,
-            params.mainloop.cp_world_size /* cp_world_size */,
-            params.mainloop.cp_rank /* cp_rank */,
-            params.mainloop.cp_tot_seqused_k /* cp_tot_seqused_k */};
+        SeqlenInfo seqlen_info{static_cast<uint32_t>(get<2>(block_coord)) /* batch_idx */,
+                               static_cast<uint32_t>(get<0>(params.mainloop.shape_Q)) /* seqlen_q_static */,
+                               static_cast<uint32_t>(params.mainloop.seqlen_k_static) /* seqlen_k_static */,
+                               static_cast<uint32_t>(get<0>(params.mainloop.shape_K_new)) /* shape_K_new_0 */,
+                               params.mainloop.cu_seqlens_q /* cu_seqlens_q */,
+                               params.mainloop.cu_seqlens_k /* cu_seqlens_k */,
+                               params.mainloop.cu_seqlens_k_new /* cu_seqlens_k_new */,
+                               params.mainloop.seqused_q /* seqused_q */,
+                               params.mainloop.seqused_k /* seqused_k */,
+                               params.mainloop.leftpad_k /* ptr_leftpad_k */,
+                               params.mainloop.seqlens_rotary /* seqlens_rotary */,
+                               params.mainloop.cp_world_size /* cp_world_size */,
+                               params.mainloop.cp_rank /* cp_rank */,
+                               params.mainloop.cp_tot_seqused_k /* cp_tot_seqused_k */};
 
         if constexpr (IsAppendKV) {
           barrier_kv.sync();

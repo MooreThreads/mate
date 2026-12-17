@@ -1,8 +1,19 @@
 import torch
 from mate.execution_context import skip_kernel_launch_if_dry_run
+from mate.gdn_kernels.tilelang.gdn_checkpoint import (
+    checkpoint_offsets,
+    checkpoint_rows,
+    dense_checkpoint_offsets,
+)
 from mate.gdn_kernels.tilelang.gdn_state import (
     pass_through_prefill_states,
     prepare_prefill_states,
+)
+from mate.gdn_kernels.tilelang.gdn_utils import (
+    index_cast_macro,
+    large_offset_pass_configs,
+    needs_large_offsets,
+    without_tiny_offset_hint,
 )
 from mate.utils import cosize
 import tilelang
@@ -10,37 +21,41 @@ import tilelang.language as T
 
 __all__ = ["fused_chunk_gdn_prefill"]
 
+# Placeholder pool handed to the kernel when checkpoints are off: the store is a
+# compile-time branch, so the pointer is never dereferenced.
+_HS_DUMMY: dict[tuple, torch.Tensor] = {}
 
-@tilelang.jit(
-    pass_configs={
-        tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False,
-        tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: False,
-        tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: False,
-        tilelang.PassConfigKey.TL_ENABLE_MUSA_BURST: True,
-        tilelang.PassConfigKey.TL_ENABLE_REDUCE_BURST: True,
-        tilelang.PassConfigKey.TL_DISABLE_SAFE_MEMORY_ACCESS: True,
-        tilelang.PassConfigKey.TL_DISABLE_INDEX_TYPE_PROMOTION: True,
-        tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
-    },
-    compile_flags=[
-        "-Od3",
-        "-fno-signed-zeros",
-        "-fmusa-flush-denormals-to-zero",
-        "-mllvm",
-        "-mtgpu-if-convert=1",
-        "-mllvm",
-        "-misched=mtgpu-max-ilp",
-        "-mllvm",
-        "-mtgpu-tiny-offset-hint=1",
-        "-mllvm",
-        "-mtgpu-enable-postra-sched=0",
-        "-mllvm",
-        "-misched-recompute-slotindex=1",
-        "-mllvm",
-        "-mtgpu-combine-fop-instr=1",
-    ],
-)
-def tilelang_fused_chunk_gdn_prefill(
+
+_PREFILL_PASS_CONFIGS = {
+    tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False,
+    tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: False,
+    tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: False,
+    tilelang.PassConfigKey.TL_ENABLE_MUSA_BURST: True,
+    tilelang.PassConfigKey.TL_ENABLE_REDUCE_BURST: True,
+    tilelang.PassConfigKey.TL_DISABLE_SAFE_MEMORY_ACCESS: True,
+    tilelang.PassConfigKey.TL_DISABLE_INDEX_TYPE_PROMOTION: True,
+    tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
+}
+_PREFILL_COMPILE_FLAGS = [
+    "-Od3",
+    "-fno-signed-zeros",
+    "-fmusa-flush-denormals-to-zero",
+    "-mllvm",
+    "-mtgpu-if-convert=1",
+    "-mllvm",
+    "-misched=mtgpu-max-ilp",
+    "-mllvm",
+    "-mtgpu-tiny-offset-hint=1",
+    "-mllvm",
+    "-mtgpu-enable-postra-sched=0",
+    "-mllvm",
+    "-misched-recompute-slotindex=1",
+    "-mllvm",
+    "-mtgpu-combine-fop-instr=1",
+]
+
+
+def _fused_chunk_gdn_prefill_builder(
     H,
     Hg,
     DK,
@@ -64,6 +79,10 @@ def tilelang_fused_chunk_gdn_prefill(
     use_state_indices=False,
     use_initial_state_mask=False,
     state_indices_dtype=None,
+    store_h=False,
+    hs_dtype="float32",
+    ckpt_stride=1,
+    large_offsets=False,
 ):
     batch_size = T.dynamic("batch_size")
     use_state_metadata = use_state_indices or use_initial_state_mask
@@ -105,19 +124,29 @@ def tilelang_fused_chunk_gdn_prefill(
     )
     indices_dtype = state_indices_dtype if use_state_indices else seqlen_dtype
     mask_dtype = "bool" if use_initial_state_mask else seqlen_dtype
+    hs_shape = (T.dynamic("hs_rows"), H, DV, DK)
+    co_shape = (T.dynamic("co_n"),)
 
-    q_stride_b = T.dynamic("q_stride_b")
-    q_stride_t = T.dynamic("q_stride_t")
-    q_stride_h = T.dynamic("q_stride_h")
-    k_stride_b = T.dynamic("k_stride_b")
-    k_stride_t = T.dynamic("k_stride_t")
-    k_stride_h = T.dynamic("k_stride_h")
-    v_stride_b = T.dynamic("v_stride_b")
-    v_stride_t = T.dynamic("v_stride_t")
-    v_stride_h = T.dynamic("v_stride_h")
+    qkv_stride_dtype = "int64" if large_offsets else "int32"
+    idx = index_cast_macro(large_offsets)
+    q_stride_b = T.dynamic("q_stride_b", qkv_stride_dtype)
+    q_stride_t = T.dynamic("q_stride_t", qkv_stride_dtype)
+    q_stride_h = T.dynamic("q_stride_h", qkv_stride_dtype)
+    k_stride_b = T.dynamic("k_stride_b", qkv_stride_dtype)
+    k_stride_t = T.dynamic("k_stride_t", qkv_stride_dtype)
+    k_stride_h = T.dynamic("k_stride_h", qkv_stride_dtype)
+    v_stride_b = T.dynamic("v_stride_b", qkv_stride_dtype)
+    v_stride_t = T.dynamic("v_stride_t", qkv_stride_dtype)
+    v_stride_h = T.dynamic("v_stride_h", qkv_stride_dtype)
     q_strides = (q_stride_b, q_stride_t, q_stride_h, 1)
     k_strides = (k_stride_b, k_stride_t, k_stride_h, 1)
     v_strides = (v_stride_b, v_stride_t, v_stride_h, 1)
+    a_strides = (
+        T.dynamic("a_stride_b", "int64"),
+        T.dynamic("a_stride_t", "int64"),
+        T.dynamic("a_stride_h", "int64"),
+        1,
+    )
     dense_state_strides = (H * DK * DV, DK * DV, DV, 1)
     h0_strides = (
         dense_state_strides
@@ -180,13 +209,19 @@ def tilelang_fused_chunk_gdn_prefill(
         q: T.StridedTensor(q_shape, q_strides, qkva_dtype),
         k: T.StridedTensor(k_shape, k_strides, qkva_dtype),
         v: T.StridedTensor(v_shape, v_strides, qkva_dtype),
-        a: T.Tensor(a_shape, dtype=qkva_dtype),
+        a: (
+            T.StridedTensor(a_shape, a_strides, qkva_dtype)
+            if large_offsets
+            else T.Tensor(a_shape, dtype=qkva_dtype)
+        ),
         g: T.Tensor(g_shape, dtype=g_dtype),
         b: T.Tensor(b_shape, dtype=b_dtype),
         h0: T.StridedTensor(h0_shape, h0_strides, h0_dtype),
         cu_seqlens: T.Tensor(seqlens_shape, dtype=seqlen_dtype),
         o: T.Tensor(o_shape, dtype=o_dtype),
         ht: T.StridedTensor(ht_shape, ht_strides, ht_dtype),
+        hs: T.Tensor(hs_shape, dtype=hs_dtype),
+        chunk_offsets: T.Tensor(co_shape, dtype=seqlen_dtype),
         state_indices: T.StridedTensor(indices_shape, indices_strides, indices_dtype),
         has_initial_state: T.StridedTensor(mask_shape, mask_strides, mask_dtype),
     ):
@@ -223,6 +258,8 @@ def tilelang_fused_chunk_gdn_prefill(
             seq_len = seq_end_idx - seq_start_idx
             num_iters = T.alloc_var("int32")
             num_iters = T.ceildiv(seq_len, block_S)
+            chunk_base = T.alloc_var("int32")
+            chunk_base = chunk_offsets[bb] if store_h else 0
 
             q_shared = T.alloc_shared((2, block_S, DK), dtype=qkva_dtype)
             k_shared = T.alloc_shared((2, block_S, DK), dtype=qkva_dtype)
@@ -233,6 +270,10 @@ def tilelang_fused_chunk_gdn_prefill(
             b_shared = T.alloc_shared((2, block_S), dtype=accum_dtype, scope="shared")
 
             h_shared = T.alloc_shared((DK, DV), dtype=qkva_dtype)
+            if store_h:
+                # Checkpoint staging: half of V, padded so the column reads and the
+                # contiguous K writes stay bank-conflict free.
+                hs_stage = T.alloc_shared((DV // 2, DK + 2), dtype=hs_dtype)
             vd_shared = T.alloc_shared((block_S, DV), dtype=qkva_dtype)
             g_exp_shared = T.alloc_shared(
                 (2, block_S), dtype=accum_dtype, scope="shared"
@@ -263,12 +304,12 @@ def tilelang_fused_chunk_gdn_prefill(
             scaled_k_is_ready = T.alloc_barrier(arrive_count=512)
             vd_is_ready = T.alloc_barrier(arrive_count=128)
             vd_is_free = T.alloc_barrier(arrive_count=512)
-            h_is_ready = T.alloc_barrier(arrive_count=512)
+            h_is_ready = T.alloc_barrier(arrive_count=[512] * 2)
             h_is_free = T.alloc_barrier(arrive_count=256)
 
             b_bytes = 4 if b_dtype in (torch.float32, "float32") else 2
             b_robust_desc = T.make_robust_desc(
-                T.address_of(b[batch_idx, seq_start_idx, 0]),
+                T.address_of(b[idx(batch_idx), idx(seq_start_idx), 0]),
                 cosize((seq_end_idx - seq_start_idx, H)) * b_bytes,
             )
 
@@ -277,7 +318,7 @@ def tilelang_fused_chunk_gdn_prefill(
             with T.ws(0):
                 w_local = T.alloc_local([4], accum_dtype)
                 for i_s in T.serial(num_iters):
-                    T.barrier_wait(h_is_ready, i_s % 2)
+                    T.barrier_wait(h_is_ready[i_s % 2], consumer_phase(i_s))
                     T.barrier_wait(k_is_ready[i_s % 2], consumer_phase(i_s))
                     # U = K @ S
                     T.gemm(
@@ -348,7 +389,7 @@ def tilelang_fused_chunk_gdn_prefill(
                     valid_seqs = T.min(seq_end_idx - store_left, block_S)
 
                     T.barrier_wait(q_is_ready[i_s % 2], consumer_phase(i_s))
-                    T.barrier_wait(h_is_ready, i_s % 2)
+                    T.barrier_wait(h_is_ready[i_s % 2], consumer_phase(i_s))
                     T.gemm(
                         q_shared[i_s % 2, :, :],
                         h_shared,
@@ -385,7 +426,12 @@ def tilelang_fused_chunk_gdn_prefill(
                     # remap it while storing directly to the global output.
                     for j_s, j_v in T.Parallel(block_S, DV):
                         if j_s < valid_seqs:
-                            o[batch_idx, store_left + j_s, bh, inv_perm_dv(j_v)] = (
+                            o[
+                                idx(batch_idx),
+                                idx(store_left + j_s),
+                                bh,
+                                inv_perm_dv(j_v),
+                            ] = (
                                 T.if_then_else(valid_state, o_fragment[j_s, j_v], 0.0)
                                 if use_state_indices
                                 else o_fragment[j_s, j_v]
@@ -396,12 +442,17 @@ def tilelang_fused_chunk_gdn_prefill(
                 # Preserve the original compile-time branch without metadata.
                 if read_initial_state if use_state_metadata else use_initial_state:
                     for j_k, j_v in T.Parallel(DV, DK):
-                        h_fragment[j_k, j_v] = h0[
-                            state_slot if use_state_indices else T.cast(bb, "int64"),
-                            bh,
-                            inv_perm_dv(j_v),
-                            j_k,
-                        ]
+                        h_fragment[j_k, j_v] = T.cast(
+                            h0[
+                                state_slot
+                                if use_state_indices
+                                else T.cast(bb, "int64"),
+                                bh,
+                                inv_perm_dv(j_v),
+                                j_k,
+                            ],
+                            accum_dtype,
+                        )
                 else:
                     for j_k, j_v in T.Parallel(DK, DV):
                         h_fragment[j_k, j_v] = 0.0
@@ -416,7 +467,47 @@ def tilelang_fused_chunk_gdn_prefill(
                     T.lma_wait()
                     # Rendezvous all four state writers before publishing the tile.
                     T.sync_threads(2, 512)
-                    T.barrier_arrive(h_is_ready)
+                    # Double-buffer h_is_ready to avoid back-to-back single-barrier
+                    # phase wraparound on MP31 ASYNC.WAIT.
+                    T.barrier_arrive(h_is_ready[i_s % 2])
+                    if store_h:
+                        # Checkpoint = S before tokens 0, N, 2N, ... of this sequence
+                        # (same index map as ht). 64-bit row: checkpoints can exceed
+                        # 2**31 bytes.
+                        #
+                        # The pool is [V, K] while the published tile is [K, V], so this
+                        # is a transpose. Stage half of V in padded shared memory and
+                        # write eight contiguous K values per thread: a direct element-wise
+                        # transposed store turns every 2-byte element into its own request
+                        # (~4x the coalesced traffic).
+                        if i_s % ckpt_stride == 0:
+                            for half in T.serial(2):
+                                T.sync_threads(2, 512)
+                                for j_k, j_v in T.Parallel(DK, DV // 2):
+                                    hs_stage[j_v, j_k] = h_shared[
+                                        j_k, half * (DV // 2) + j_v
+                                    ]
+                                # Shared stores here go through the asynchronous local
+                                # path, so the stage has to land before the barrier makes
+                                # it visible: without this wait a few 4-byte pieces of the
+                                # last-issued copies are read back stale.
+                                T.lma_wait()
+                                T.sync_threads(2, 512)
+                                for j_v, j_k in T.Parallel(DV // 2, DK):
+                                    hs[
+                                        T.cast(
+                                            chunk_base + i_s // ckpt_stride, "int64"
+                                        ),
+                                        bh,
+                                        inv_perm_dv(half * (DV // 2) + j_v),
+                                        j_k,
+                                    ] = (
+                                        T.if_then_else(
+                                            valid_state, hs_stage[j_v, j_k], 0.0
+                                        )
+                                        if use_state_indices
+                                        else hs_stage[j_v, j_k]
+                                    )
 
                     T.barrier_wait(q_is_ready[i_s % 2], consumer_phase(i_s))
                     T.barrier_wait(k_is_ready[i_s % 2], consumer_phase(i_s))
@@ -529,7 +620,7 @@ def tilelang_fused_chunk_gdn_prefill(
                                 bh,
                                 inv_perm_dv(j_v),
                                 j_k,
-                            ] = h_fragment[j_k, j_v]
+                            ] = T.cast(h_fragment[j_k, j_v], ht_dtype)
 
             with T.ws(6):
                 if tx < 800:
@@ -610,14 +701,14 @@ def tilelang_fused_chunk_gdn_prefill(
                         if is_log_space:
                             g_prefix = T.if_then_else(
                                 gb_lane < valid_seqs,
-                                g[batch_idx, load_left + gb_lane, bh],
+                                g[idx(batch_idx), idx(load_left + gb_lane), bh],
                                 -float("inf"),
                             )
                         else:
                             g_prefix = T.log(
                                 T.if_then_else(
                                     gb_lane < valid_seqs,
-                                    g[batch_idx, load_left + gb_lane, bh],
+                                    g[idx(batch_idx), idx(load_left + gb_lane), bh],
                                     1e-43,
                                 )
                             )
@@ -689,8 +780,41 @@ def tilelang_fused_chunk_gdn_prefill(
         f"_blocks{int(dense_state_blocks)}"
         f"_idx{int(use_state_indices)}{_symbol_part(indices_dtype) if use_state_indices else ''}"
         f"_mask{int(use_initial_state_mask)}"
+        f"_hs{int(store_h)}{_symbol_part(hs_dtype) if store_h else ''}"
+        f"{f'_ck{ckpt_stride}' if store_h else ''}"
+        f"{'_i64' if large_offsets else ''}"
     )
     return tilelang_fused_chunk_gdn_prefill_kernel.with_attr("global_symbol", symbol)
+
+
+_PREFILL_LARGE_PASS_CONFIGS = large_offset_pass_configs(_PREFILL_PASS_CONFIGS)
+_PREFILL_LARGE_COMPILE_FLAGS = without_tiny_offset_hint(_PREFILL_COMPILE_FLAGS)
+
+tilelang_fused_chunk_gdn_prefill = tilelang.jit(
+    pass_configs=_PREFILL_PASS_CONFIGS, compile_flags=_PREFILL_COMPILE_FLAGS
+)(_fused_chunk_gdn_prefill_builder)
+tilelang_fused_chunk_gdn_prefill_large = tilelang.jit(
+    pass_configs=_PREFILL_LARGE_PASS_CONFIGS,
+    compile_flags=_PREFILL_LARGE_COMPILE_FLAGS,
+)(_fused_chunk_gdn_prefill_builder)
+# store_h: machine LICM hoists the per-element checkpoint store offsets out of the
+# chunk loop and spills them, which costs more than the stores themselves. The
+# checkpoint staging tile must also stay private to this kernel: aliasing it with a
+# live pipeline buffer silently corrupts both the pool and the tile.
+tilelang_fused_chunk_gdn_prefill_hs = tilelang.jit(
+    pass_configs=_PREFILL_PASS_CONFIGS,
+    compile_flags=_PREFILL_COMPILE_FLAGS + ["-mllvm", "-disable-machine-licm"],
+)(_fused_chunk_gdn_prefill_builder)
+tilelang_fused_chunk_gdn_prefill_hs_large = tilelang.jit(
+    pass_configs=_PREFILL_LARGE_PASS_CONFIGS,
+    compile_flags=_PREFILL_LARGE_COMPILE_FLAGS + ["-mllvm", "-disable-machine-licm"],
+)(_fused_chunk_gdn_prefill_builder)
+_PREFILL_JITS = {
+    (False, False): tilelang_fused_chunk_gdn_prefill,
+    (False, True): tilelang_fused_chunk_gdn_prefill_large,
+    (True, False): tilelang_fused_chunk_gdn_prefill_hs,
+    (True, True): tilelang_fused_chunk_gdn_prefill_hs_large,
+}
 
 
 def fused_chunk_gdn_prefill(
@@ -705,20 +829,27 @@ def fused_chunk_gdn_prefill(
     scale: float | None = None,
     initial_state: torch.Tensor | None = None,
     output_final_state: bool = True,
-    output_h: bool = False,
     output_o: bool = True,
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     is_log_space: bool = True,
     state_indices: torch.Tensor | None = None,
     has_initial_state: torch.Tensor | None = None,
+    checkpoint_every_n_tokens: int = 0,
 ):
     batch_size, num_tokens, Hg, K = k.shape
     _, _, H, V = v.shape
-    scale = scale or K ** (-0.5)
+    if scale is None:
+        scale = K**-0.5
+    # A zero compile-time scale can produce an empty MCC commit group. State
+    # recurrence is independent of the query scale, so only the output is zeroed.
+    zero_scale = scale == 0.0
+    if zero_scale:
+        scale = 1.0
     assert K == V == 128
     assert chunk_size == 64
     assert q.stride(-1) == k.stride(-1) == v.stride(-1) == 1
+    store_checkpoints = checkpoint_every_n_tokens > 0
 
     if cu_seqlens is None:
         real_batch_size = batch_size
@@ -740,7 +871,33 @@ def fused_chunk_gdn_prefill(
         state_indices=state_indices,
         has_initial_state=has_initial_state,
     )
-    h = None
+    state_checkpoints = None
+    chunk_offsets = cu_seqlens
+    if store_checkpoints:
+        every_n = checkpoint_every_n_tokens
+        rows = checkpoint_rows(
+            num_tokens=num_tokens,
+            num_seqs=real_batch_size,
+            every_n_tokens=every_n,
+            is_varlen=is_varlen,
+        )
+        if is_varlen:
+            chunk_offsets = checkpoint_offsets(cu_seqlens, every_n)
+        else:
+            chunk_offsets = dense_checkpoint_offsets(
+                batch_size, num_tokens, every_n, k.device
+            )
+        state_checkpoints = torch.empty((rows, H, V, K), dtype=q.dtype, device=k.device)
+        hs = state_checkpoints
+    else:
+        key = (H, K, V, k.device)
+        hs = _HS_DUMMY.get(key)
+        if hs is None:
+            hs = torch.empty((1, H, V, K), dtype=torch.float32, device=k.device)
+            # A build pass runs under a dry-run context where allocation may yield a
+            # fake tensor; caching it would hand that pointer to later real calls.
+            if not skip_kernel_launch_if_dry_run():
+                _HS_DUMMY[key] = hs
 
     if output is None:
         o = torch.empty_like(v)
@@ -769,7 +926,7 @@ def fused_chunk_gdn_prefill(
             )
         return (
             o if output_o else None,
-            h if output_h else None,
+            state_checkpoints,
             final_state if output_final_state else None,
         )
 
@@ -779,7 +936,20 @@ def fused_chunk_gdn_prefill(
         and initial_state.stride()[1:] == (V * K, K, 1)
         and final_state.stride()[1:] == (V * K, K, 1)
     )
-    tilelang_fused_chunk_gdn_prefill_kernel = tilelang_fused_chunk_gdn_prefill(
+    large_offsets = needs_large_offsets(
+        q,
+        k,
+        v,
+        a,
+        g,
+        b,
+        o,
+        initial_state if use_initial_state else None,
+        final_state if output_final_state else None,
+        state_checkpoints,
+    )
+    prefill_jit = _PREFILL_JITS[(store_checkpoints, large_offsets)]
+    tilelang_fused_chunk_gdn_prefill_kernel = prefill_jit(
         H,
         Hg,
         K,
@@ -803,6 +973,10 @@ def fused_chunk_gdn_prefill(
         use_state_indices=state_indices is not None,
         use_initial_state_mask=has_initial_state is not None,
         state_indices_dtype=state_indices.dtype if state_indices is not None else None,
+        store_h=store_checkpoints,
+        hs_dtype=q.dtype if store_checkpoints else torch.float32,
+        ckpt_stride=checkpoint_every_n_tokens // chunk_size if store_checkpoints else 1,
+        large_offsets=large_offsets,
     )
     if not skip_kernel_launch_if_dry_run():
         tilelang_fused_chunk_gdn_prefill_kernel(
@@ -816,6 +990,8 @@ def fused_chunk_gdn_prefill(
             cu_seqlens,
             o,
             final_state,
+            hs,
+            chunk_offsets,
             # Unused when the compile-time use_state_indices /
             # use_initial_state_mask flags are off; a tensor of the same rank is
             # passed only to match the fixed kernel signature.
@@ -825,12 +1001,12 @@ def fused_chunk_gdn_prefill(
 
     if not output_final_state:
         final_state = None
-    if not output_h:
-        h = None
+    if zero_scale and output_o:
+        o.zero_()
     if not output_o:
         o = None
 
-    return o, h, final_state
+    return o, state_checkpoints, final_state
 
 
 if __name__ == "__main__":

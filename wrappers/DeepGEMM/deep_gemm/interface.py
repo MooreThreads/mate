@@ -23,9 +23,61 @@ from mate.gemm import (
     ragged_m_moe_gemm_8bit,
     ragged_moe_gemm_mixed_dtype,
 )
+from mate.hyperconnection import mega_mhc as mate_mega_mhc
+from mate.mega_gate_interface import mega_gate
 from mate.utils import ceil_div
 from .utils import get_mk_alignment_for_contiguous_layout
 from .utils.w4a8 import _is_packed_fp4, _prepare_m_grouped_w4a8_operands
+
+
+def bf16_mega_gate(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    num_topk: int,
+    use_shared_as_routed: bool,
+    num_shared_experts: int,
+    routed_scaling_factor: float,
+    ep_rank: int,
+    scoring_func: str = "sqrtsoftplus",
+    mask: Optional[torch.Tensor] = None,
+    bias: Optional[torch.Tensor] = None,
+    image_bias: Optional[torch.Tensor] = None,
+    image_token_mask: Optional[torch.Tensor] = None,
+    fix_routing_mask: Optional[torch.Tensor] = None,
+    to_physical_map: Optional[torch.Tensor] = None,
+    logical_count: Optional[torch.Tensor] = None,
+    unmapped_topk_idx: Optional[torch.Tensor] = None,
+    force_random: Optional[torch.Tensor] = None,
+    out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Project and route tokens, selecting the implementation for the input device.
+
+    ``unmapped_topk_idx``, when provided, is an in-place ``int64[T, num_topk]``
+    input/output buffer (unit inner stride, non-overlapping rows): fixed-routing
+    rows read logical IDs in ``[0, E)``, and every row is written back (logical
+    IDs on active non-random rows, ``-1`` on masked or forced-random rows).
+    Restore caller-owned fixed indices before reusing the buffer across calls.
+    """
+    return mega_gate(
+        x,
+        weight,
+        num_topk,
+        use_shared_as_routed,
+        num_shared_experts,
+        routed_scaling_factor,
+        ep_rank,
+        scoring_func,
+        mask,
+        bias,
+        image_bias,
+        image_token_mask,
+        fix_routing_mask,
+        to_physical_map,
+        logical_count,
+        unmapped_topk_idx,
+        force_random,
+        out,
+    )
 
 
 def bf16_gemm_nt(
@@ -161,12 +213,13 @@ def m_grouped_bf16_gemm_nt_contiguous(
     expected_m_for_psum_layout: Optional[int] = None,
     alignment_m: Optional[int] = None,
     backend: str = "auto",
+    grouped_mode: str = "per_token",
 ):
     _ = compiled_dims
     assert use_psum_layout is None
     assert ensure_zero_padding is None
     assert expected_m_for_psum_layout is None
-    if alignment_m is None:
+    if grouped_mode == "per_token" and alignment_m is None:
         alignment_m = get_mk_alignment_for_contiguous_layout()
 
     ragged_m_moe_gemm_16bit(
@@ -174,6 +227,38 @@ def m_grouped_bf16_gemm_nt_contiguous(
         b,
         grouped_layout,
         d,
+        gemm_mode=grouped_mode,
+        alignment_m=alignment_m,
+        backend=backend,
+    )
+
+
+def m_grouped_bf16_gemm_nn_contiguous(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    d: torch.Tensor,
+    grouped_layout: torch.Tensor,
+    compiled_dims: str = "nk",
+    use_psum_layout: Optional[bool] = None,
+    ensure_zero_padding: Optional[bool] = None,
+    alignment_m: Optional[int] = None,
+    backend: str = "auto",
+    grouped_mode: str = "per_token",
+):
+    _ = compiled_dims
+    assert use_psum_layout is None
+    assert ensure_zero_padding is None
+    if grouped_mode == "per_token" and alignment_m is None:
+        alignment_m = get_mk_alignment_for_contiguous_layout()
+
+    ragged_m_moe_gemm_16bit(
+        a,
+        b,
+        grouped_layout,
+        d,
+        gemm_mode=grouped_mode,
+        major_a_mode="K",
+        major_b_mode="N",
         alignment_m=alignment_m,
         backend=backend,
     )
@@ -222,6 +307,7 @@ def m_grouped_fp8_fp4_gemm_nt_contiguous(
     expected_m_for_psum_layout: Optional[int] = None,
     alignment_m: Optional[int] = None,
     backend: str = "auto",
+    grouped_mode: str = "per_token",
 ):
     _ = compiled_dims
     assert disable_ue8m0_cast is None or disable_ue8m0_cast is True
@@ -237,6 +323,10 @@ def m_grouped_fp8_fp4_gemm_nt_contiguous(
     if a_is_fp4:
         raise NotImplementedError("Mate W4A8 does not support packed FP4 A")
     if a_is_fp8 and b_is_fp4:
+        if grouped_mode != "per_token":
+            raise ValueError(
+                'W4A8 m_grouped_fp8_fp4_gemm_nt_contiguous only supports grouped_mode="per_token"'
+            )
         w4a8_a, w4a8_b = _prepare_m_grouped_w4a8_operands(
             a, b, recipe, recipe_a, recipe_b
         )
@@ -262,7 +352,7 @@ def m_grouped_fp8_fp4_gemm_nt_contiguous(
         raise ValueError(
             "m_grouped_fp8_fp4_gemm_nt_contiguous expects FP8 A and B tensors"
         )
-    if alignment_m is None:
+    if grouped_mode == "per_token" and alignment_m is None:
         alignment_m = get_mk_alignment_for_contiguous_layout()
 
     ragged_m_moe_gemm_8bit(
@@ -270,6 +360,7 @@ def m_grouped_fp8_fp4_gemm_nt_contiguous(
         b,
         grouped_layout,
         d,
+        gemm_mode=grouped_mode,
         scale_granularity_mnk=recipe,
         alignment_m=alignment_m,
         backend=backend,
@@ -286,8 +377,9 @@ def m_grouped_fp8_gemm_nn_contiguous(
     disable_ue8m0_cast: bool = True,
     alignment_m: Optional[int] = None,
     backend: str = "auto",
+    grouped_mode: str = "per_token",
 ):
-    if alignment_m is None:
+    if grouped_mode == "per_token" and alignment_m is None:
         alignment_m = get_mk_alignment_for_contiguous_layout()
     mate_m_grouped_fp8_gemm_nn_contiguous(
         a,
@@ -299,6 +391,7 @@ def m_grouped_fp8_gemm_nn_contiguous(
         disable_ue8m0_cast=disable_ue8m0_cast,
         alignment_m=alignment_m,
         backend=backend,
+        grouped_mode=grouped_mode,
     )
 
 
@@ -786,6 +879,60 @@ def tf32_hc_prenorm_gemm(
     num_splits: Optional[int] = None,
 ):
     return mate_tf32_hc_prenorm_gemm(a, b, d, sqr_sum, num_splits=num_splits)
+
+
+def mega_mhc(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    shifted_prev_mix: Optional[torch.Tensor],
+    post_mix: torch.Tensor,
+    comb_res_mix: torch.Tensor,
+    fn: torch.Tensor,
+    mix_scales: torch.Tensor,
+    mix_bases: torch.Tensor,
+    hc_mult: int,
+    hc_norm_eps: float,
+    hc_pre_eps: float,
+    hc_post_scale: float,
+    sinkhorn_eps: float,
+    num_sinkhorn_iters: int,
+    rmsnorm_weight: torch.Tensor,
+    rmsnorm_eps: float,
+    rmsnorm_scale: float,
+    new_residual: torch.Tensor,
+    new_prev_mix: Optional[torch.Tensor],
+    new_post_mix: torch.Tensor,
+    new_comb_res_mix: torch.Tensor,
+    y_bf16: torch.Tensor,
+    y_fp8: Optional[torch.Tensor] = None,
+    y_gemm_sf: Optional[torch.Tensor] = None,
+) -> None:
+    return mate_mega_mhc(
+        x,
+        residual,
+        shifted_prev_mix,
+        post_mix,
+        comb_res_mix,
+        fn,
+        mix_scales,
+        mix_bases,
+        hc_mult,
+        hc_norm_eps,
+        hc_pre_eps,
+        hc_post_scale,
+        sinkhorn_eps,
+        num_sinkhorn_iters,
+        rmsnorm_weight,
+        rmsnorm_eps,
+        rmsnorm_scale,
+        new_residual,
+        new_prev_mix,
+        new_post_mix,
+        new_comb_res_mix,
+        y_bf16,
+        y_fp8=y_fp8,
+        y_gemm_sf=y_gemm_sf,
+    )
 
 
 def get_paged_mqa_logits_metadata(

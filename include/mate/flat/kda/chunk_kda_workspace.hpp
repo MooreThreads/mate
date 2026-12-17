@@ -59,7 +59,7 @@ struct ChunkKdaWorkspace {
   }
 
   // Per-field element counts, one record each.  These stay the *field* sizes:
-  // K1 also uses them as loop/vector counts (e.g. the MP32 prepare drain), so
+  // K1 also uses them as loop/vector counts, so
   // they must never be reused as a record stride.
   static constexpr int64_t DecayedElements   = int64_t(2 * kChunk) * kHeadDim;
   static constexpr int64_t KRestoredElements = int64_t(kChunk) * kHeadDim;
@@ -68,12 +68,7 @@ struct ChunkKdaWorkspace {
   // `total` is one fp32 row per record.  ScaleElements counts fp32 elements.
   static constexpr int64_t ScaleElements = kHeadDim;
 
-  // Field offsets inside one record block, in Element units.  `p` precedes
-  // `inverse` so the MP32 recurrence can read both as ONE 32-row tile: rows
-  // 0..15 are P (the C rows owned by warps 0/1, which also own the decayed Q
-  // rows, i.e. the output path) and rows 16..31 the inverse (warps 2/3, the K
-  // rows, i.e. the U path).  Both fields are kChunk x kChunk, so the order swap
-  // leaves every offset and the record stride unchanged.
+  // Field offsets inside one record block, in Element units.
   static constexpr int64_t DecayedOffset   = 0;
   static constexpr int64_t KRestoredOffset = DecayedOffset + DecayedElements;
   static constexpr int64_t POffset         = KRestoredOffset + KRestoredElements;

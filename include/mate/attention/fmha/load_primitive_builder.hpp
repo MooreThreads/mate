@@ -12,7 +12,8 @@ template <class Element,
           class StrideK_,
           TME::CacheHint InnerHint  = TME::CacheHint::CACHE_NORMAL,
           TME::CacheHint OuterHint  = TME::CacheHint::CACHE_NORMAL,
-          int            VectorBits = 128>
+          int            VectorBits = 128,
+          class MmaElement          = Element>
 struct Mp31FmhaTmeLoadKeyBuilder {
   static constexpr int MmaAtomN    = 8;
   static constexpr int Fragment    = VectorBits / sizeof_bits_v<Element>;
@@ -46,7 +47,7 @@ struct Mp31FmhaTmeLoadKeyBuilder {
 
   using TmeKTileShape = decltype(make_shape(shape(PermuteTileN{}), Int<SmemTileK>{}));
 
-  using TME_K = decltype(make_tme_copy<InnerHint, OuterHint>(
+  using TME_K = decltype(make_tme_copy<InnerHint, OuterHint, MmaElement>(
       MP31_TME_LOAD{},
       make_tensor(make_gmem_ptr(static_cast<Element const*>(nullptr)), repeat_like(StrideK{}, int32_t(0)), StrideK{}),
       take<0, 2>(SmemLayoutK{}),
@@ -61,7 +62,7 @@ struct Mp31FmhaTmeLoadKeyBuilder {
 
     auto permuted_gtensor = make_tensor(gtensor.data(), composition(gtensor.layout(), permute_tile));
 
-    return mute::make_tme_copy<InnerHint, OuterHint>(
+    return mute::make_tme_copy<InnerHint, OuterHint, MmaElement>(
         MP31_TME_LOAD{}, permuted_gtensor, take<0, 2>(SmemLayoutK{}), TmeKTileShape{});
   }
 

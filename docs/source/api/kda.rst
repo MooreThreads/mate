@@ -48,8 +48,7 @@ Chunk KDA at a glance
 - Optional preallocated ``output`` and ``final_state``
 - Optional per-chunk ``chunk_states`` pool sized with
   ``mate.kda.kda_chunk_state_rows``
-- Optional state checkpoints via ``checkpoint_every_n_tokens=C`` on MP31 and
-  MP32
+- Optional state checkpoints via ``checkpoint_every_n_tokens=C`` on MP31
 
 Chunk KDA toolchain requirements
 --------------------------------
@@ -159,7 +158,7 @@ matches the cuDNN frontend GDN ``state_checkpoints`` output.
    * - Item
      - Supported scope
    * - Architecture
-     - MP31 and MP32
+     - MP31
    * - Cadence
      - ``C`` is ``0`` (disabled) or a positive multiple of the kernel chunk,
        ``16``
