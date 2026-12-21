@@ -428,7 +428,7 @@ def _fused_chunk_gdn_prefill_builder(
                         if j_s < valid_seqs:
                             o[
                                 idx(batch_idx),
-                                idx(store_left + j_s),
+                                idx(store_left) + j_s,
                                 bh,
                                 inv_perm_dv(j_v),
                             ] = (
