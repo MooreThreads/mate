@@ -194,7 +194,7 @@ def _kkt_solve_builder(
         T.warpgroup_commit_batch()
         for k_s, k_t in T.Parallel(32, 32):
             if k_s < valid_seqs:
-                a[idx(data_batch_idx), idx(left + k_s), bh, k_t] = a32i0_shared[
+                a[idx(data_batch_idx), idx(left) + k_s, bh, k_t] = a32i0_shared[
                     k_s, k_t
                 ]
         T.warpgroup_wait(0)
@@ -204,18 +204,18 @@ def _kkt_solve_builder(
         T.warpgroup_commit_batch()
         for k_s, k_t in T.Parallel(32, 32):
             if 32 + k_s < valid_seqs:
-                a[idx(data_batch_idx), idx(left + 32 + k_s), bh, 32 + k_t] = (
+                a[idx(data_batch_idx), idx(left) + 32 + k_s, bh, 32 + k_t] = (
                     a32i1_shared[k_s, k_t]
                 )
         T.warpgroup_wait(0)
         for k_s, k_t in T.Parallel(32, 32):
             if 32 + k_s < valid_seqs:
-                a[idx(data_batch_idx), idx(left + 32 + k_s), bh, k_t] = a32o_fragment[
+                a[idx(data_batch_idx), idx(left) + 32 + k_s, bh, k_t] = a32o_fragment[
                     k_s, k_t
                 ]
         for k_s, k_t in T.Parallel(32, 32):
             if k_s < valid_seqs:
-                a[idx(data_batch_idx), idx(left + k_s), bh, 32 + k_t] = 0
+                a[idx(data_batch_idx), idx(left) + k_s, bh, 32 + k_t] = 0
 
     if is_varlen:
 
