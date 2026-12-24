@@ -818,6 +818,35 @@ def test_sparse_mla_packed_poisoned_mask(variant):
 
 
 @supported_musa_compute_capability([31])
+def test_v41_bm16_decode_scale_groups(monkeypatch):
+    """A single doubled scale must affect exactly one 32-element group."""
+    monkeypatch.delenv("MATE_MODEL1_DECODE_FORCE_BM64", raising=False)
+    q = torch.zeros((1, 1, 8, 512), dtype=torch.bfloat16, device="musa")
+    # One page of 64 identical E4M3 rows (1.0), followed by UE8M0 scales.
+    cache = torch.full((1, 64, 1, 528), 0x38, dtype=torch.uint8, device="musa")
+    scales = cache.view(-1)[64 * 512 :].view(64, 16)
+    scales.fill_(127)
+    scales[:, 1] = 128
+    indices = torch.arange(64, dtype=torch.int32, device="musa").view(1, 1, 64)
+    out, _ = mate.flashmla.flash_mla_with_kvcache(
+        q,
+        cache,
+        None,
+        None,
+        512,
+        None,
+        None,
+        is_fp8_kvcache=True,
+        indices=indices,
+    )
+    raise_complete_if_dry_run()
+    # Zero queries give uniform attention over identical values.
+    expected = torch.ones_like(q)
+    expected[..., 32:64] = 2
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+@supported_musa_compute_capability([31])
 def test_v41_known_packed_values():
     """Anchor both page-footer layouts to explicit bytes, independently of quantizers."""
     import math
